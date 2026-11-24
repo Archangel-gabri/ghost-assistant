@@ -6,7 +6,7 @@ import types
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication
 
 
@@ -76,6 +76,41 @@ def enqueue(*events):
     thread.start()
     thread.join(timeout=2)
     assert not thread.is_alive()
+
+
+def test_tray_menu_retains_and_dispatches_show_and_exit(qt_app, monkeypatch):
+    monkeypatch.syspath_prepend(str(SRC))
+    from tray_icon import QSystemTrayIcon, TrayIcon
+
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    invoked = []
+    tray = TrayIcon(qt_app, lambda: invoked.append("show"), lambda: invoked.append("exit"))
+    try:
+        assert tray.setup()
+        actions = [action for action in tray._menu.actions() if not action.isSeparator()]
+        assert [action.text() for action in actions] == ["Show Control Panel", "Exit"]
+        for action in actions:
+            action.trigger()
+        assert invoked == ["show", "exit"]
+    finally:
+        tray.dispose()
+
+
+def test_explicit_exit_finishes_qt_event_loop(overlay, qt_app):
+    previous = qt_app.quitOnLastWindowClosed()
+    qt_app.setQuitOnLastWindowClosed(False)
+    overlay.show()
+    deadline = QTimer()
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(lambda: qt_app.exit(71))
+    deadline.start(500)
+    try:
+        QTimer.singleShot(0, overlay._quit)
+        assert qt_app.exec() == 0
+        assert not overlay.isVisible()
+    finally:
+        deadline.stop()
+        qt_app.setQuitOnLastWindowClosed(previous)
 
 
 @pytest.mark.parametrize("error", ["[claude failed: exit 7]", "[timeout]"])

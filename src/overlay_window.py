@@ -418,7 +418,8 @@ class OverlayWindow(QWidget):
         if self._tray:
             self._tray.dispose()
             self._tray = None
-        self.close()
+        if self.close():
+            QApplication.quit()
 
     def closeEvent(self, e):
         if self._quit_close:

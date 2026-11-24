@@ -13,7 +13,7 @@ Uses QSystemTrayIcon — works on X11, XWayland, and GNOME Wayland
 import logging
 from pathlib import Path
 
-from PySide6.QtGui import QIcon, QAction
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 
 logger = logging.getLogger("tray")
@@ -55,15 +55,13 @@ class TrayIcon:
             QMenu::item:selected { background-color: #3a3a3a; }
         """)
 
-        show_action = QAction("Show Control Panel")
+        show_action = self._menu.addAction("Show Control Panel")
         show_action.triggered.connect(self._on_show or (lambda: None))
-        self._menu.addAction(show_action)
 
         self._menu.addSeparator()
 
-        quit_action = QAction("Exit")
+        quit_action = self._menu.addAction("Exit")
         quit_action.triggered.connect(self._on_quit or self._app.quit)
-        self._menu.addAction(quit_action)
 
         self._tray.setContextMenu(self._menu)
         self._tray.show()
