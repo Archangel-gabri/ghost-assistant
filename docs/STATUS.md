@@ -4,6 +4,40 @@ This file keeps dated verification evidence and machine-specific compatibility d
 project overview. Results below are historical checkpoints, not claims about every current machine
 or provider account. The last full checkpoint recorded in the previous README was 2026-09-07.
 
+## Interview copilot checkpoint (2026-11-23)
+
+The product was rebuilt around a live interview instead of a code assistant with
+voice: question gate, manual/auto modes with one answer at a time, dialogue memory,
+CV/vacancy/notes retrieval, HTTP streaming transport with route and model fallback,
+on-demand screenshot with the overlay cut out of the frame, stealth mode, interview
+records with debrief, a `ghostctl` command socket, and `--selftest`.
+
+| Check | Evidence |
+|---|---|
+| Offline gate | **356 passed / 1 skipped**, `ruff check src tests` clean, `git diff --check` clean. New suites: gate timing, HTTP transport against a real local SSE server, route/proxy/model fallback, interview flow with a fake session (metrics, interruption, records, on-demand capture, late CV pickup), overlay controls, command socket. |
+| `--selftest` on the owner's laptop | Transport `http: gpt-6.2-sol`; endpoint answers in 1.1–3.6 s with 21 models; PipeWire monitor present; CV loaded (8038 chars); screenshot excludes the overlay region; hotkeys grabbed with an explicit Wayland caveat; ghostctl socket reported; record directory writable. |
+| Owner launcher | `ghost-owner --check` → `{"configuration_ready": true, "model_request": false}`; `--gui-smoke` → visible xcb window, no worker, capture off. The launcher now accepts the `http` provider (it previously only validated `codex`). |
+| End-to-end answer | `ghost-owner --once "Что ты знаешь про pytest?"` streamed a CV-grounded answer: first token 5536 ms, total 9527 ms. |
+| End-to-end through the overlay | Autostart + `ghostctl ask` answered in 3408 ms to the first token / 4647 ms total. Found and fixed here: the overlay's tool dropdown replaced `backend.http_spec` with `null` at start, so the interview stopped immediately. |
+| Wayland screenshot | `mss` of the live overlay returned a black frame; KWin `ScreenShot2.CaptureArea` dispatches correctly (FD in, PNG out) but answers `The process is not authorized to take a screenshot` until screen-record permission is granted. A detail-less frame is never sent as a picture. |
+| Router model sweep | 21 models, time to first token: `gpt-6.2-sol` 4.0 s (chosen), `gpt-6-luna` 3.4 s, `gpt-6-astra` 3.8 s, `gpt-6.1-sol` 3.1 s with spikes to 20 s, `gpt-5.6-luna` 6.8 s, `gpt-6-sol`/`gpt-6.1-terra`/`gpt-5.6-terra` 18–19 s, `gpt-6.2-astra` 39 s; image models, `gpt-6-chat-thinking` and `qwen38-flash-next-uncensored` do not answer chat on this router. |
+| Route flakiness | The endpoint intermittently stalls TLS: 1 of 4 direct and 2 of 4 proxied `curl` attempts answered in one test window. Handled by two direct attempts, the local Happ proxy as a second route, and `fallback_models`, all inside one deadline. |
+
+### Open items
+
+- **STT quality.** `whisper_model: small` is configured, but the model is not
+  downloaded: on 2026-11-23 the Hugging Face blob host `us.aws.cdn.hf.co` stalled
+  from this network over the direct route, the Happ proxy and `hf-mirror.com`
+  (metadata requests answer in ~1 s; a 20 MB range never completed). The cached
+  `base` model measured 0/5 semantic stems on synthetic Russian speech earlier.
+  Re-run `hf download Systran/faster-whisper-small` when that host is reachable and
+  repeat the synthetic fixture before trusting Russian speech quality.
+- **A real interview.** Two-device screen-share invisibility of the stealth
+  overlay, hearing the interviewer through the loopback monitor inside Zoom/Meet,
+  and microphone fallback need the owner's acceptance; nothing here proves them.
+- The legacy CLI adapters keep their earlier limits (provider isolation and image
+  handling remain partly unproven); HTTP is now the recommended path.
+
 ## Offline test gate
 
 ```bash

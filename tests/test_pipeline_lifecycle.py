@@ -66,7 +66,7 @@ def harness(monkeypatch, app):
             self.warmup.set()
             return Result("warmup")
 
-        def ask_stream(self, question, on_chunk, screenshot_path=None):
+        def ask_stream(self, question, on_chunk, screenshot_path=None, cancel=None):
             self.calls.append(question)
             if state.behavior:
                 return state.behavior(self, question, on_chunk)

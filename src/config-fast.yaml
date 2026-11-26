@@ -2,10 +2,12 @@
 # faster-whisper "base" (RU+EN) + claude haiku. Balanced speed/accuracy on CPU.
 
 screenshot:
-  interval_ms: 500
+  enabled: false                   # к каждому вопросу экран не нужен
+  on_demand: true                  # снимок по кнопке или Ctrl+Shift+S
   path: "temp_screen.png"
-  hash_threshold: 5
   monitor: 0
+  hash_threshold: 5
+  max_side: 1568
 
 backend:
   provider: "claude"
@@ -27,16 +29,43 @@ backend:
   whisper_model: "base"
   language: "ru"
 
-prompt:
-  template: |
-    Answer the following spoken question shortly and accurately.
-    Language: Russian (ответь на русском).
-    Keep it 1-2 sentences. Refer to project architecture or code visible in the attached screenshot: {screenshot_path}
+# Профиль кандидата: ответы строятся на его опыте, а не на общих словах.
+context:
+  language: "ru"
+  resume: ""                       # путь к резюме (md/txt)
+  job_description: ""              # вакансия
+  notes: ""                        # свои заготовки ответов
+  knowledge_dir: materials         # сюда кладутся выжимки и вопросы компании
+  knowledge_chunks: 3
+  custom_instructions: ""
 
-    Question: {question}
+prompt:
+  # system — постоянная часть (одинакова весь созвон, поэтому кэшируется провайдером).
+  # user — что подставлять под каждый вопрос: {question}, {dialogue}, {screenshot}.
+  system: ""
+  user: |
+    {dialogue}Вопрос интервьюера: {question}{screenshot}
+    Ответь по правилам: 3-5 коротких пунктов, сначала суть, язык {language}.
+
+behavior:
+  mode: auto
+  fast_ms: 150
+  medium_ms: 500
+  slow_ms: 900
+  interrupt_on_new_question: true
+  history_turns: 14
+  record: true
+  records_dir: records
 
 overlay:
   enabled: true
   opacity: 0.8
   position: "bottom-center"
-  auto_fade_seconds: 15
+  stealth: none                    # none | bypass
+  title: "Ghost"
+
+hotkeys:
+  ask: "Ctrl+Return"
+  screenshot: "Ctrl+Shift+S"
+  hide: "Ctrl+Shift+H"
+  mode: "Ctrl+Shift+A"

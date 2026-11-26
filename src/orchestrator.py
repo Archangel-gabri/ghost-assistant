@@ -1,10 +1,12 @@
 """
-orchestrator.py — LLM backend manager (Claude CLI or Codex CLI).
+orchestrator.py — one interface to the model that answers the interviewer.
 
-Supports:
-  - Claude Code CLI (--print mode): models fable, opus, sonnet, haiku
-  - Codex CLI (exec mode): models gpt-5.6-sol, o3, gpt-5.5, etc.
-  - Mock fallback if no CLI is available
+Transports, fastest first:
+  - "http": streaming OpenAI-compatible / Anthropic endpoint (live interview path)
+  - "claude": Claude Code CLI in --print mode
+  - "codex": Codex CLI in exec mode
+  - "generic": any user-defined CLI from tools.yaml
+  - mock fallback when nothing usable is configured
 """
 
 import logging
@@ -16,24 +18,25 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from collections import deque
 from typing import Optional, Callable
 from cli_contract import CLIContractError, codex_isolation_args, read_screenshot
+from llm_http import HTTPBackend, HTTPConfigurationError, backend_from_spec
+from llm_result import LLMResult
 from utils import strip_ansi
+
+__all__ = ["LLMSession", "LLMResult", "ClaudeSession"]
 
 logger = logging.getLogger("orchestrator")
 APP_ROOT = Path(__file__).resolve().parent
 MAX_PROMPT_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+DEFAULT_USER_PROMPT = (
+    "Ответь коротко и точно на вопрос, который прозвучал вслух. Язык: русский.\n"
+    "{dialogue}Вопрос: {question}{screenshot}"
+)
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 STDERR_TAIL_BYTES = 8192
-
-
-class LLMResult(str):
-    """String-compatible answer with a per-request terminal status, not shared state."""
-
-    def __new__(cls, text: str, status: str = "success"):
-        result = super().__new__(cls, text)
-        result.status = status
-        return result
 
 
 class _RequestStopped(Exception):
@@ -50,7 +53,9 @@ class LLMSession:
     def __init__(self, provider: str = "claude", model: str = "sonnet",
                  workdir: Optional[str] = None,
                  startup_timeout: float = 15.0, response_timeout: float = 60.0,
-                 command: Optional[str] = None, codex_provider_spec: Optional[dict] = None):
+                 command: Optional[str] = None, codex_provider_spec: Optional[dict] = None,
+                 http_spec: Optional[dict] = None, context=None, conversation=None,
+                 prompt_config: Optional[dict] = None):
         self.provider = provider       # "claude", "codex" or "generic"
         self.model = model             # "sonnet", "fable", "opus", "haiku", "gpt-5.6-sol", etc.
         self.workdir = Path(workdir).expanduser().resolve() if workdir else APP_ROOT
@@ -58,6 +63,12 @@ class LLMSession:
         self.response_timeout = response_timeout
         self.command = command         # generic tools: shell template with {model}
         self.codex_provider_spec = codex_provider_spec
+        self.http_spec = http_spec or {}
+        self.context = context                  # InterviewContext: resume, vacancy, knowledge
+        self.conversation = conversation        # Conversation: the dialogue so far
+        self.prompt_config = prompt_config or {}
+        self._http: Optional[HTTPBackend] = None
+        self.timings = deque(maxlen=20)
         self._mock_mode = False
         self._mode = "unknown"
         self.startup_error: Optional[str] = None
@@ -74,6 +85,8 @@ class LLMSession:
         if self._closed.is_set():
             return False
         self.startup_error = None
+        if self.provider == "http":
+            return self._start_http()
         if self.provider == "codex":
             try:
                 codex_isolation_args(self.workdir, self.codex_provider_spec, check_environment=True)
@@ -99,6 +112,28 @@ class LLMSession:
         self._mock_mode = True
         self._mode = "mock"
         return False
+
+    def _start_http(self) -> bool:
+        """Configure the streaming endpoint; a rejected key is reported, not retried."""
+        spec = dict(self.http_spec)
+        spec.setdefault("model", self.model)
+        spec.setdefault("timeout", self.response_timeout)
+        try:
+            self._http = backend_from_spec(spec)
+        except HTTPConfigurationError as error:
+            self._mode = "configuration-error"
+            self.startup_error = f"[http {error}]"
+            return False
+        if self.http_spec.get("preflight", True):
+            try:
+                self._http.list_models()
+            except HTTPConfigurationError as error:
+                self._mode = "configuration-error"
+                self.startup_error = f"[http {error}]"
+                self._http = None
+                return False
+        self._mode = "http-stream"
+        return True
 
     @property
     def mode(self) -> str:
@@ -132,34 +167,80 @@ class LLMSession:
 
         return self._request_question(question, screenshot_path)
 
-    def _request_question(self, question, screenshot_path=None, on_chunk=None):
+    def _request_question(self, question, screenshot_path=None, on_chunk=None, cancel=None):
         try:
             if self.provider == "codex":
                 # Missing custom-provider metadata must never select OpenAI silently.
                 codex_isolation_args(self.workdir, self.codex_provider_spec, check_environment=True)
             if screenshot_path:
-                if self.provider not in {"claude", "codex"}:
+                if self.provider not in {"claude", "codex", "http"}:
                     raise CLIContractError("screenshot_unsupported", "This generic CLI has no declared image transport.")
                 screenshot = read_screenshot(screenshot_path)
                 with screenshot.staged() as image:
-                    return self._dispatch_question(question, image, on_chunk)
-            return self._dispatch_question(question, None, on_chunk)
+                    return self._dispatch_question(question, image, on_chunk, cancel)
+            return self._dispatch_question(question, None, on_chunk, cancel)
         except CLIContractError as error:
             return LLMResult(f"[{self.provider} {error.code}: {error}]", "error")
         except OSError:
             return LLMResult(f"[{self.provider} screenshot_invalid: Cannot stage the selected image.]", "error")
 
-    def _dispatch_question(self, question, image, on_chunk):
-        prompt = self._build_prompt(question, str(image) if image else None)
-        if self.provider == "claude":
-            if image:
-                return self._ask_claude(prompt, on_chunk, screenshot_dir=image.parent)
-            return self._ask_claude(prompt, on_chunk)
-        if self.provider == "codex":
-            return self._ask_codex(prompt, screenshot_path=image)
-        if self.provider == "generic" and self.command:
-            return self._ask_generic(prompt)
-        return self._mock_response(question)
+    def _dispatch_question(self, question, image, on_chunk, cancel=None):
+        if self.provider == "http":
+            result = self._ask_http(question, image, on_chunk, cancel)
+        else:
+            prompt = self._build_prompt(question, str(image) if image else None)
+            if self.provider == "claude":
+                if image:
+                    result = self._ask_claude(prompt, on_chunk, screenshot_dir=image.parent)
+                else:
+                    result = self._ask_claude(prompt, on_chunk)
+            elif self.provider == "codex":
+                result = self._ask_codex(prompt, screenshot_path=image)
+            elif self.provider == "generic" and self.command:
+                result = self._ask_generic(prompt)
+            else:
+                result = self._mock_response(question)
+        return result
+
+    def _ask_http(self, question, image, on_chunk, cancel=None):
+        """Streaming request with the dialogue and the candidate's materials attached."""
+        if self._http is None:
+            return LLMResult("[http not configured]", "error")
+        try:
+            raw = image.read_bytes() if image is not None else None
+        except OSError:
+            return LLMResult("[http screenshot_invalid: cannot read the staged image]", "error")
+        if raw is not None and len(raw) > MAX_IMAGE_BYTES:
+            return LLMResult(f"[http image_too_large: {len(raw)} bytes]", "error")
+
+        transcript = self.conversation.transcript() if self.conversation is not None else ""
+        if self.context is not None:
+            system = self.context.system_prompt()
+            user_text = self.context.user_message(
+                question, transcript, str(image) if image is not None else None)
+        else:
+            system = str(self.prompt_config.get("system", "")).strip()
+            user_text = question
+        history = self.conversation.messages() if self.conversation is not None else []
+
+        started = time.monotonic()
+        first_at = []
+
+        def relay(piece: str) -> None:
+            if not first_at:
+                first_at.append(time.monotonic())
+            if on_chunk:
+                on_chunk(piece)
+
+        result = self._http.stream(system=system, history=history, user_text=user_text,
+                                   image=raw, on_chunk=relay,
+                                   cancel=self._closed if cancel is None else cancel)
+        total = int((time.monotonic() - started) * 1000)
+        first = int((first_at[0] - started) * 1000) if first_at else None
+        self.timings.append({"ms": total, "first_token_ms": first, "status": result.status})
+        if first is not None:
+            logger.info("http answer: first token %d ms, total %d ms", first, total)
+        return result
 
     # ------------------------------------------------------------------
     # Generic tool (user-defined command template in tools.yaml)
@@ -513,13 +594,13 @@ class LLMSession:
         return self._completed_result("claude", proc, final_text if terminal else "".join(chunks), "")
 
     def ask_stream(self, question: str, on_chunk: Callable[[str], None],
-                   screenshot_path: Optional[str] = None) -> str:
-        """Ask with streaming. on_chunk(text) called for each new line of response."""
+                   screenshot_path: Optional[str] = None, cancel=None) -> str:
+        """Ask with streaming. on_chunk(text) called for each fragment as it arrives."""
         if self._closed.is_set():
             return LLMResult("[cancelled]", "cancelled")
         if self._mock_mode:
             return self._mock_response(question)
-        return self._request_question(question, screenshot_path, on_chunk)
+        return self._request_question(question, screenshot_path, on_chunk, cancel)
 
     def _ask_codex(self, prompt: str, screenshot_path: Optional[Path] = None) -> str:
         args = ["codex", "exec", "--sandbox", "read-only", "--ephemeral"]
@@ -553,16 +634,24 @@ class LLMSession:
     # ------------------------------------------------------------------
 
     def _build_prompt(self, question: str, screenshot_path: Optional[str] = None) -> str:
-        img_ref = ""
-        if screenshot_path:
-            img_ref = (f"\nRefer to the code or architecture visible in the screenshot: "
-                       f"{screenshot_path}")
-        return (
-            f"Answer the following spoken question shortly and accurately.\n"
-            f"Language: Russian (ответь на русском).\n"
-            f"Keep it 1-2 sentences max.{img_ref}\n\n"
-            f"Question: {question}"
-        )
+        """One text blob for a CLI transport: the same material the HTTP path splits."""
+        if self.context is not None:
+            transcript = self.conversation.transcript() if self.conversation is not None else ""
+            user_text = self.context.user_message(question, transcript, screenshot_path)
+            system = self.context.system_prompt()
+            return f"{system}\n\n---\n\n{user_text}" if system else user_text
+
+        template = str(self.prompt_config.get("user") or DEFAULT_USER_PROMPT)
+        transcript = self.conversation.transcript() if self.conversation is not None else ""
+        dialogue = (f"Что уже звучало в этом интервью:\n{transcript}\n\n"
+                    if transcript.strip() else "")
+        screenshot = (f"\nПлюс снимок экрана с задачей: {screenshot_path}\n"
+                      if screenshot_path else "")
+        system = str(self.prompt_config.get("system") or "").strip()
+        body = template.replace("{question}", question or "").replace(
+            "{screenshot_path}", screenshot_path or "").replace(
+            "{screenshot}", screenshot).replace("{dialogue}", dialogue)
+        return f"{system}\n\n{body}" if system else body
 
     # ------------------------------------------------------------------
     # mock

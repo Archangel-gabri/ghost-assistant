@@ -140,3 +140,13 @@ config.local.yaml
 
 # workspace metadata — local only
 .proeb/
+
+# Interview records and the candidate's materials contain personal data.
+records/
+src/records/
+src/materials/*
+!src/materials/README.md
+
+# Transient captures
+src/temp_*.png
+src/selftest-screen.png

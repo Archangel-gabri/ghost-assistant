@@ -8,3 +8,9 @@ sounddevice>=0.4.5  # microphone / loopback capture
 faster-whisper>=0.10  # local speech-to-text (offline fallback)
 PyYAML>=6.0         # config + tools registry
 # Groq cloud STT needs no package — just set GROQ_API_KEY (stdlib urllib).
+# The HTTP answer transport needs no package either (stdlib urllib).
+# Optional: global hotkeys on X11. Without it the overlay keeps on-screen buttons
+# and in-window shortcuts.  pip install python-xlib
+python-xlib>=0.33 ; platform_system == "Linux"
+# Wayland (KDE) screenshots: KWin hands back real pixels over D-Bus
+jeepney>=0.7 ; platform_system == 'Linux'

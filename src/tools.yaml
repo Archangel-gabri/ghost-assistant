@@ -24,6 +24,19 @@ tools:
     codex_provider_spec: {name: openai}
     models: [gpt-5.6-luna, gpt-5.6-sol, o3, gpt-5.5]
 
+  # Streaming HTTP endpoint: the fast path for live interviews. The address and
+  # the key are read from the environment, never stored here.
+  - id: http-router
+    label: "HTTP endpoint (OpenAI)"
+    provider: http
+    http_spec:
+      base_url_env: OPENAI_BASE_URL
+      env_key: OPENAI_API_KEY
+      wire_api: chat
+      max_tokens: 400
+      first_token_timeout: 8
+    models: [gpt-6-luna, gpt-6.2-sol, gpt-6-sol, gpt-5.6-sol]
+
   # Custom Codex providers must be selected explicitly, never imported from
   # ~/.codex/config.toml. Store only metadata here, not credential values.
   # - id: codex-proxy

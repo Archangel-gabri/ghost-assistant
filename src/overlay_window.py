@@ -13,14 +13,14 @@ from pathlib import Path
 from collections import deque
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, QSize, Slot
+from PySide6.QtCore import QObject, Qt, QSize, Slot, QTimer
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QLinearGradient, QBrush, QTextCursor,
-    QTextCharFormat,
+    QTextCharFormat, QKeySequence, QShortcut,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QApplication,
-    QPushButton, QLabel, QTextEdit, QComboBox, QFileDialog,
+    QPushButton, QLabel, QTextEdit, QComboBox, QFileDialog, QLineEdit,
 )
 
 from utils import load_tools
@@ -35,7 +35,7 @@ logger = logging.getLogger("overlay")
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 # ── geometry ──
-WIN_HEIGHT = 190
+WIN_HEIGHT = 250
 WIN_WIDTH_RATIO = 0.66
 WIN_MIN_WIDTH = 360
 WIN_MIN_HEIGHT = 130
@@ -95,6 +95,20 @@ class _WorkerRelay(QObject):
     def error(self, text):
         self._dispatch(self._window._on_error, text)
 
+    @Slot(str)
+    def transcript(self, text):
+        self._dispatch(self._window._on_transcript, text)
+
+    @Slot(int, int)
+    def metrics(self, total_ms, first_ms):
+        window = self._window
+        if window._worker is self._worker and window._generation == self._generation:
+            window._on_metrics(total_ms, first_ms)
+
+    @Slot(str)
+    def record(self, path):
+        self._window._on_record_saved(path)
+
     @Slot()
     def finished(self):
         # Stop invalidates the generation before this final cleanup notification.
@@ -122,17 +136,44 @@ class OverlayWindow(QWidget):
         self._tools = [dict(tool, models=list(tool.get("models", []))) for tool in load_tools()]
         self._initial_tool_index = self._restore_backend_selection()
 
-        self.setWindowTitle("Ghost")
-        self.setWindowFlags(
-            Qt.Tool | Qt.FramelessWindowHint |
-            Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
-        )
+        self._hidden_by_user = False
+        self._hotkeys = None
+        self._control = None
+        self._shortcuts = []
+        self._hotkey_timer = None
+        self._mode = "auto"
+        self._mode_btn = None
+        overlay_cfg = self._cfg.setdefault("overlay", {})
+        self.setWindowTitle(str(overlay_cfg.get("title", "Ghost")))
+        self.setWindowFlags(self._window_flags(str(overlay_cfg.get("stealth", "none"))))
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
         self._build_ui()
         self._position()
         self._setup_tray()
+        if self._autostart_requested():
+            QTimer.singleShot(300, self._autostart)
+
+    def _autostart_requested(self) -> bool:
+        return str((self._cfg.get("overlay") or {}).get("autostart", "")).lower() \
+            in {"1", "true", "yes", "on"}
+
+    def _autostart(self):
+        """No click before the interview: overlay.autostart starts listening."""
+        if self._worker is None and not self._stopping:
+            self._on_start()
+
+    # ── window layer ──
+
+    @staticmethod
+    def _window_flags(stealth: str):
+        """Tool window by default; "bypass" drops it off the window manager entirely."""
+        flags = (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                 | Qt.NoDropShadowWindowHint)
+        if stealth in {"bypass", "override"}:
+            return flags | Qt.X11BypassWindowManagerHint
+        return flags
 
     # ── positioning ──
 
@@ -172,23 +213,14 @@ class OverlayWindow(QWidget):
 
         top.addStretch()
 
-        # tool selector (data-driven)
-        self._tool = QComboBox()
-        self._tool.addItems([t["label"] for t in self._tools])
-        self._tool.setCurrentIndex(self._initial_tool_index)
-        self._tool.setStyleSheet(self._combo_style())
-        self._tool.currentIndexChanged.connect(self._on_tool_changed)
-        top.addWidget(self._tool)
-
-        # model selector
-        self._model = QComboBox()
-        self._model.setMinimumWidth(118)
-        self._model.setStyleSheet(self._combo_style())
-        top.addWidget(self._model)
-        self._refresh_models()
-        configured_model = self._cfg.get("backend", {}).get("model")
-        if isinstance(configured_model, str) and configured_model:
-            self._model.setCurrentText(configured_model)
+        # Tool and model pickers belong to the CLI adapters. With the HTTP
+        # profile the config already says which model answers, and a dropdown
+        # that silently rewrites it is how an interview loses its transport.
+        if not self._pickers_visible():
+            self._tool = None
+            self._model = None
+        else:
+            self._build_backend_pickers(top)
 
         # screenshot toggle (pill)
         self._scr = QPushButton()
@@ -250,11 +282,78 @@ class OverlayWindow(QWidget):
         self._answer_area.setHtml(self._welcome_html())
         outer.addWidget(self._answer_area, 1)
 
+        # ── what the interviewer said, and the typed question ──
+        caption_row = QHBoxLayout()
+        caption_row.setSpacing(8)
+        self._caption = QLabel("")
+        self._caption.setStyleSheet(f"color: {TEXT_2}; font-size: 11px; {FONT}")
+        caption_row.addWidget(self._caption, 1)
+        self._pace_lbl = QLabel("")
+        self._pace_lbl.setStyleSheet(f"color: {GREEN}; font-size: 11px; {FONT}")
+        caption_row.addWidget(self._pace_lbl)
+        outer.addLayout(caption_row)
+
+        ask_row = QHBoxLayout()
+        ask_row.setSpacing(8)
+        self._input = QLineEdit()
+        self._input.setPlaceholderText("Вопрос или задача — Enter спрашивает, Esc прячет")
+        self._input.setStyleSheet(f"""
+            QLineEdit {{
+                background: {CTRL_BG}; border: 1px solid {CTRL_BORDER};
+                border-radius: 13px; padding: 6px 12px; color: {TEXT};
+                font-size: 13px; {FONT}
+            }}
+        """)
+        self._input.returnPressed.connect(self._ask_from_input)
+        ask_row.addWidget(self._input, 1)
+
+        self._ask_btn = QPushButton("Спросить")
+        self._ask_btn.setStyleSheet(self._primary_style(GREEN))
+        self._ask_btn.setToolTip("Спросить сейчас (Ctrl+Enter)")
+        self._ask_btn.clicked.connect(self._ask_from_input)
+        ask_row.addWidget(self._ask_btn)
+        outer.addLayout(ask_row)
+
         # ── status row ──
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+
+        self._mode_btn = QPushButton()
+        self._mode_btn.setCheckable(True)
+        self._mode_btn.setStyleSheet(self._toggle_style())
+        self._mode_btn.clicked.connect(self._toggle_mode)
+        status_row.addWidget(self._mode_btn)
+        self._set_mode_ui(str(self._cfg.get("behavior", {}).get("mode", "auto")))
+
+        self._snap_btn = QPushButton()
+        self._snap_btn.setIcon(icon("camera", "#8e8e93", 18))
+        self._snap_btn.setIconSize(QSize(18, 18))
+        self._snap_btn.setStyleSheet(self._icon_style())
+        self._snap_btn.setToolTip("Снять экран к следующему ответу (Ctrl+Shift+S)")
+        self._snap_btn.clicked.connect(self._snap_now)
+        status_row.addWidget(self._snap_btn)
+
+        self._hide_btn = QPushButton()
+        self._hide_btn.setIcon(icon("eye", "#8e8e93", 18))
+        self._hide_btn.setIconSize(QSize(18, 18))
+        self._hide_btn.setStyleSheet(self._icon_style())
+        self._hide_btn.setToolTip("Скрыть оверлей (Ctrl+Shift+H)")
+        self._hide_btn.clicked.connect(self.toggle_hide)
+        status_row.addWidget(self._hide_btn)
+
+        self._profile_btn = QPushButton("Профиль")
+        self._profile_btn.setStyleSheet(self._chip_style())
+        self._profile_btn.setToolTip("Резюме и вакансия, по которым отвечают")
+        self._profile_btn.clicked.connect(self._pick_profile)
+        status_row.addWidget(self._profile_btn)
+
         self._status_lbl = QLabel(self._stt_badge())
         self._status_lbl.setAlignment(Qt.AlignCenter)
         self._status_lbl.setStyleSheet(f"color: {TEXT_2}; font-size: 11px; {FONT}")
-        outer.addWidget(self._status_lbl)
+        status_row.addWidget(self._status_lbl, 1)
+        outer.addLayout(status_row)
+
+        self._setup_hotkeys()
 
     # ── style helpers ──
 
@@ -337,6 +436,30 @@ class OverlayWindow(QWidget):
 
     # ── data-driven tool/model ──
 
+    def _pickers_visible(self) -> bool:
+        configured = (self._cfg.get("overlay") or {}).get("pickers")
+        if configured is not None:
+            return bool(configured)
+        provider = str((self._cfg.get("backend") or {}).get("provider", "claude")).lower()
+        return provider != "http"
+
+    def _build_backend_pickers(self, top):
+        self._tool = QComboBox()
+        self._tool.addItems([t["label"] for t in self._tools])
+        self._tool.setCurrentIndex(self._initial_tool_index)
+        self._tool.setStyleSheet(self._combo_style())
+        self._tool.currentIndexChanged.connect(self._on_tool_changed)
+        top.addWidget(self._tool)
+
+        self._model = QComboBox()
+        self._model.setMinimumWidth(118)
+        self._model.setStyleSheet(self._combo_style())
+        top.addWidget(self._model)
+        self._refresh_models()
+        configured_model = self._cfg.get("backend", {}).get("model")
+        if isinstance(configured_model, str) and configured_model:
+            self._model.setCurrentText(configured_model)
+
     def _restore_backend_selection(self) -> int:
         """Retain an explicit backend even if it is absent from tools.yaml."""
         backend = self._cfg.get("backend", {})
@@ -349,10 +472,15 @@ class OverlayWindow(QWidget):
                 continue
             if provider == "generic" and tool.get("command") != backend.get("command"):
                 continue
+            configured_spec = backend.get("http_spec")
+            if provider == "http" and tool.get("http_spec") not in (None, {}, configured_spec):
+                continue
             if provider == "codex":
                 # Python equality considers 1 == True. Keep the original
                 # metadata so strict preflight still rejects an invalid type.
                 tool["codex_provider_spec"] = backend.get("codex_provider_spec")
+            if provider == "http":
+                tool["http_spec"] = configured_spec or tool.get("http_spec")
             if isinstance(model, str) and model and model not in tool["models"]:
                 tool["models"].append(model)
             return index
@@ -365,14 +493,22 @@ class OverlayWindow(QWidget):
             "models": [model if isinstance(model, str) and model else ("sonnet" if provider == "claude" else "")],
             "command": backend.get("command"),
             "codex_provider_spec": backend.get("codex_provider_spec"),
+            "http_spec": backend.get("http_spec"),
         })
         return len(self._tools) - 1
 
     def _current_tool(self) -> dict:
+        if self._tool is None:
+            backend = self._cfg.get("backend", {})
+            return {"id": "__profile__", "label": str(backend.get("provider", "")),
+                    "provider": backend.get("provider"), "models": [backend.get("model") or ""],
+                    "http_spec": backend.get("http_spec")}
         idx = self._tool.currentIndex()
         return self._tools[idx] if 0 <= idx < len(self._tools) else self._tools[0]
 
     def _refresh_models(self):
+        if self._model is None:
+            return
         self._model.clear()
         self._model.addItems([str(m) for m in self._current_tool().get("models", [])])
 
@@ -410,6 +546,7 @@ class OverlayWindow(QWidget):
 
     def _quit(self):
         self._quit_close = True
+        self._teardown_hotkeys()
         self._on_stop()
         if self._worker is None:
             self._finish_close()
@@ -437,8 +574,11 @@ class OverlayWindow(QWidget):
         if self._worker is not None or self._quit_close:
             return
         tool = self._current_tool()
-        model = self._model.currentText()
         be = self._cfg.setdefault("backend", {})
+        if self._model is None:
+            model = str(be.get("model") or "")
+        else:
+            model = self._model.currentText()
         if tool.get("provider") == "codex":
             try:
                 codex_isolation_args(Path(be.get("workdir") or PROJECT_ROOT), tool.get("codex_provider_spec"))
@@ -448,10 +588,12 @@ class OverlayWindow(QWidget):
         from worker import PipelineWorker
         self._start.setEnabled(False)
 
-        be["provider"] = tool.get("provider", "claude")
-        be["model"] = model
-        be["command"] = tool.get("command")
-        be["codex_provider_spec"] = tool.get("codex_provider_spec")
+        if self._tool is not None:
+            be["provider"] = tool.get("provider", "claude")
+            be["model"] = model
+            be["command"] = tool.get("command")
+            be["codex_provider_spec"] = tool.get("codex_provider_spec")
+            be["http_spec"] = tool.get("http_spec")
         self._cfg.setdefault("screenshot", {})["enabled"] = self._scr.isChecked()
 
         self._status_lbl.setText(f"○ Запуск {tool['label']} · {model}…")
@@ -467,7 +609,17 @@ class OverlayWindow(QWidget):
         self._worker.status_changed.connect(relay.status, Qt.QueuedConnection)
         self._worker.error_occurred.connect(relay.error, Qt.QueuedConnection)
         self._worker.finished.connect(relay.finished, Qt.QueuedConnection)
+        for name, handler in (("transcript_received", relay.transcript),
+                              ("metrics", relay.metrics),
+                              ("record_saved", relay.record)):
+            signal = getattr(self._worker, name, None)
+            if signal is not None:
+                signal.connect(handler, Qt.QueuedConnection)
+        setter = getattr(self._worker, "set_mode", None)
+        if setter is not None:
+            setter(self._mode)
         self._worker.start()
+        self._push_exclude_rect()
         self._stop.setEnabled(True)
 
     def _on_stop(self):
@@ -477,6 +629,7 @@ class OverlayWindow(QWidget):
             self._generation += 1
             self._stopping = True
             self._worker.stop()
+        self._close_control_socket()
         self._start.setEnabled(self._worker is None and not self._quit_close)
         self._stop.setEnabled(False)
         self._status_lbl.setText(self._stt_badge())
@@ -485,6 +638,8 @@ class OverlayWindow(QWidget):
         self._got_chunks = False
         self._answer_start = None
         self._answer_pending = False
+        self._caption.setText("")
+        self._pace_lbl.setText("")
 
     def _on_worker_finished(self, worker):
         if self._worker is not worker:
@@ -588,6 +743,229 @@ class OverlayWindow(QWidget):
         if s == "listening":
             self._status_lbl.setText("● Слушаю…")
 
+    # ── interview controls ──
+
+    def _ask_from_input(self):
+        text = self._input.text().strip()
+        worker = self._worker
+        if worker is None:
+            self._status_lbl.setText("● Сначала нажми ▶ — я должен слушать интервью")
+            return
+        ask = getattr(worker, "ask_now", None)
+        if ask is None or not ask(text or None):
+            self._status_lbl.setText("● Пока нечего спрашивать")
+            return
+        self._input.clear()
+        self._snap_btn.setIcon(icon("camera", "#8e8e93", 18))
+
+    def _snap_now(self):
+        worker = self._worker
+        request = getattr(worker, "request_screenshot", None)
+        if request is None:
+            self._status_lbl.setText("● Снимок нужен во время интервью")
+            return
+        request()
+        self._snap_btn.setIcon(icon("camera", ACCENT, 18))
+        self._status_lbl.setText("● Снимок экрана пойдёт в следующий ответ")
+
+    def _toggle_mode(self):
+        self._set_mode_ui("manual" if self._mode == "auto" else "auto")
+        setter = getattr(self._worker, "set_mode", None)
+        if setter is not None:
+            setter(self._mode)
+
+    def _set_mode_ui(self, mode: str):
+        self._mode = "manual" if str(mode).lower() == "manual" else "auto"
+        if self._mode_btn is None:
+            return
+        self._mode_btn.setText("Ручной" if self._mode == "manual" else "Авто")
+        self._mode_btn.setChecked(self._mode == "manual")
+        self._mode_btn.setToolTip(
+            "Отвечаю только по кнопке или Ctrl+Enter" if self._mode == "manual"
+            else "Отвечаю сам, когда интервьюер закончил вопрос")
+
+    def _pick_profile(self):
+        start = os.path.expanduser("~")
+        resume, _ = QFileDialog.getOpenFileName(
+            self, "Резюме (md или txt)", start, "Текст (*.md *.txt);;Все файлы (*)")
+        if not resume:
+            return
+        context = self._cfg.setdefault("context", {})
+        context["resume"] = resume
+        vacancy, _ = QFileDialog.getOpenFileName(
+            self, "Вакансия (md или txt)", start, "Текст (*.md *.txt);;Все файлы (*)")
+        if vacancy:
+            context["job_description"] = vacancy
+        self._profile_btn.setText(Path(resume).stem[:18] or "Профиль")
+        refresh = getattr(self._worker, "refresh_context", None)
+        if refresh is not None:
+            refresh()
+            self._status_lbl.setText("● Профиль обновлён: ответы опираются на него")
+
+    def _on_transcript(self, text: str):
+        short = text if len(text) <= 120 else text[:117] + "…"
+        self._caption.setText(f"Слышу: {short}")
+
+    def _on_metrics(self, total_ms: int, first_ms: int):
+        if total_ms >= 4000:
+            colour = RED
+        elif total_ms >= 2000:
+            colour = "#ff9f0a"
+        else:
+            colour = GREEN
+        self._pace_lbl.setText(f"первый ответ {first_ms / 1000:.1f} с · всего {total_ms / 1000:.1f} с")
+        self._pace_lbl.setStyleSheet(f"color: {colour}; font-size: 11px; {FONT}")
+
+    def _on_record_saved(self, path: str):
+        self._caption.setText(f"Запись: {Path(path).name}")
+
+    # ── hiding and window exclusion ──
+
+    def toggle_hide(self):
+        """Emergency hide: the answer must not be visible when someone shares."""
+        if self.isVisible():
+            self.hide()
+            self._hidden_by_user = True
+        else:
+            self.show()
+            self.raise_()
+            self._hidden_by_user = False
+
+    def _push_exclude_rect(self):
+        """Keep our own answer out of every screenshot we send to the model."""
+        setter = getattr(self._worker, "set_exclude_rect", None)
+        if setter is None:
+            return
+        if self.isVisible():
+            geometry = self.frameGeometry()
+            setter((geometry.x(), geometry.y(), geometry.width(), geometry.height()))
+        else:
+            setter(None)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._push_exclude_rect()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._push_exclude_rect()
+
+    # ── hotkeys ──
+
+    def _setup_hotkeys(self):
+        # The socket works everywhere, including Wayland, where the compositor
+        # refuses to hand global keys to an X11 window.
+        self._start_control_socket()
+        if QApplication.platformName() == "offscreen":
+            return
+        from hotkeys import Hotkeys, available, configured_combos
+        configured = configured_combos(self._cfg)
+        if available():
+            manager = Hotkeys()
+            bound = 0
+            bound += manager.bind(configured["ask"], self._ask_from_input)
+            bound += manager.bind(configured["screenshot"], self._snap_now)
+            bound += manager.bind(configured["hide"], self.toggle_hide)
+            bound += manager.bind(configured["mode"], self._toggle_mode)
+            if bound and manager.start():
+                self._hotkeys = manager
+                self._ensure_drain_timer()
+                logger.info("global hotkeys: %s", ", ".join(manager.names))
+                return
+            manager.stop()
+        self._setup_fallback_shortcuts(configured)
+
+    def _setup_fallback_shortcuts(self, configured: dict):
+        """No X grab: keys work only while the overlay itself is focused."""
+        for combo, handler in ((configured["ask"], self._ask_from_input),
+                               (configured["screenshot"], self._snap_now),
+                               (configured["hide"], self.toggle_hide),
+                               (configured["mode"], self._toggle_mode)):
+            sequence = QKeySequence(combo)
+            if sequence.isEmpty():
+                continue
+            shortcut = QShortcut(sequence, self)
+            shortcut.setContext(Qt.ApplicationShortcut)
+            shortcut.activated.connect(handler)
+            self._shortcuts.append(shortcut)
+
+    def _ensure_drain_timer(self):
+        """One poll drives both key grabs and the command socket."""
+        if self._hotkey_timer is not None:
+            return
+        timer = QTimer(self)
+
+        def drain():
+            if self._hotkeys is not None:
+                self._hotkeys.drain()
+            if self._control is not None:
+                self._control.drain()
+
+        timer.timeout.connect(drain)
+        timer.start(60)
+        self._hotkey_timer = timer
+
+    # ── remote commands (ghostctl) ──
+
+    def _start_control_socket(self):
+        from control import ControlSocket
+        configured = (self._cfg.get("overlay") or {}).get("control_socket")
+        socket_ = ControlSocket(
+            {"ask": self._remote_ask, "snap": self._snap_now, "hide": self.toggle_hide,
+             "mode": self._remote_mode, "status": self._remote_status},
+            path=str(configured) if configured else None)
+        started = socket_.start()
+        if started is None:
+            return
+        self._control = socket_
+        self._status_lbl.setToolTip(f"ghostctl: {started}")
+        logger.info("ghostctl commands on %s", started)
+        self._ensure_drain_timer()
+
+    def _remote_ask(self, text=None):
+        text = str(text).strip() if text else ""
+        if text:
+            self._input.setText(text)
+        self._ask_from_input()
+        return {"sent": bool(self._worker is not None)}
+
+    def _remote_mode(self, mode):
+        self._set_mode_ui(str(mode))
+        setter = getattr(self._worker, "set_mode", None)
+        if setter is not None:
+            setter(self._mode)
+        return {"mode": self._mode}
+
+    def _remote_status(self):
+        worker = self._worker
+        state = {"running": worker is not None, "mode": self._mode,
+                 "hidden": not self.isVisible(),
+                 "hotkeys": bool(self._hotkeys),
+                 "socket": str(self._control.path) if self._control else None}
+        pending = getattr(worker, "pending_context", None)
+        if pending is not None:
+            state.update(pending())
+        record = getattr(worker, "record_path", None)
+        if record:
+            state["record"] = str(record)
+        return state
+
+    def _close_control_socket(self):
+        """No interview, no command channel: `ghostctl` must fail loudly instead."""
+        if self._control is not None:
+            self._control.close()
+            self._control = None
+
+    def _teardown_hotkeys(self):
+        self._close_control_socket()
+        if self._hotkey_timer is not None:
+            self._hotkey_timer.stop()
+            self._hotkey_timer = None
+        if self._hotkeys is not None:
+            self._hotkeys.stop()
+            self._hotkeys = None
+        self._shortcuts.clear()
+
     # ── frosted-glass background ──
 
     def paintEvent(self, e):
@@ -616,7 +994,8 @@ class OverlayWindow(QWidget):
         self._on_answer(text)
 
     def force_hide(self):
-        self._quit()
+        """Kept for callers: hide the overlay instead of ending the session."""
+        self.toggle_hide()
 
     # ── drag & resize ──
     _drag_pos = None
@@ -679,3 +1058,4 @@ class OverlayWindow(QWidget):
     def mouseReleaseEvent(self, e):
         self._drag_pos = None
         self._resize_edge = None
+        self._push_exclude_rect()

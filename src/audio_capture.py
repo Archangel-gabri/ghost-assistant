@@ -221,7 +221,9 @@ class AudioCapture:
                  language: Optional[str] = "ru",
                  output_dir: Optional[str] = None,
                  on_error: Optional[Callable[[str], None]] = None,
-                 stop_event: Optional[threading.Event] = None):
+                 stop_event: Optional[threading.Event] = None,
+                 gate=None, on_transcript: Optional[Callable[[str], None]] = None,
+                 silence_timeout: Optional[float] = None):
         """
         Args:
             on_question: callback(text) when a question is transcribed.
@@ -234,6 +236,10 @@ class AudioCapture:
             output_dir: directory for owned temporary WAV files (default: cwd).
             on_error: reports capture/STT failures without treating them as questions.
             stop_event: optional shared terminal cancellation event.
+            gate: QuestionGate deciding when a transcript is worth an answer.
+                  Without one, every transcription is delivered as it is.
+            on_transcript: every raw transcription, answered or not (captions/record).
+            silence_timeout: seconds of silence that end an utterance.
         """
         self._callback = on_question
         self._error_callback = on_error
@@ -248,6 +254,9 @@ class AudioCapture:
         self._stt_backend = stt_backend
         self._whisper_model = whisper_model
         self._language = language
+        self._gate = gate
+        self._on_transcript = on_transcript
+        self._silence_timeout = float(silence_timeout) if silence_timeout else SILENCE_TIMEOUT
 
         # state
         self._stream: Optional[object] = None
@@ -432,6 +441,22 @@ class AudioCapture:
 
     # ---- internals ----
 
+    def _deliver(self, text: str, now: float) -> None:
+        """Hand a transcription to the gate, or straight to the caller when there is none."""
+        if self._on_transcript is not None:
+            try:
+                self._on_transcript(text)
+            except Exception as error:
+                logger.warning("transcript handler failed: %s", type(error).__name__)
+        if self._gate is None:
+            self._callback(text)
+            return
+        self._gate.feed(text, now)
+
+    @property
+    def gate(self):
+        return self._gate
+
     def _report_error(self, message: str) -> None:
         if self._stop_event.is_set() or self._error_callback is None:
             return
@@ -545,11 +570,18 @@ class AudioCapture:
         """VAD + buffer management for a single audio block."""
         if self._stop_event.is_set() or not self._running:
             return
+        if self._gate is not None:
+            due = self._gate.due(now)
+            if due:
+                self._callback(due)
+
         speech = self._vad.is_speech(chunk)
         if self._stop_event.is_set() or not self._running:
             return
 
         if speech:
+            if self._gate is not None:
+                self._gate.note_speech(now)
             self._audio_buffer.append((now, chunk))
             while len(self._audio_buffer) > self._max_buffer_blocks:
                 self._audio_buffer.popleft()
@@ -571,7 +603,7 @@ class AudioCapture:
             if self._speech_active:
                 if self._silence_start is None:
                     self._silence_start = now
-                elif (now - self._silence_start) >= SILENCE_TIMEOUT:
+                elif (now - self._silence_start) >= self._silence_timeout:
                     logger.debug(f"VAD: silence {now - self._silence_start:.1f}s → trigger")
                     self._save_and_transcribe(now)
                     self._speech_active = False
@@ -692,7 +724,7 @@ class AudioCapture:
                 )
             text = self._stt.transcribe(str(wav_path), language=self._language)
             if text and not self._stop_event.is_set() and self._running:
-                self._callback(text)
+                self._deliver(text, time.time())
         except Exception as error:
             cleanup_incomplete = getattr(error, "cleanup_incomplete", False)
             if cleanup_incomplete and wav_path is not None:

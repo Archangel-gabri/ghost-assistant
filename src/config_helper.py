@@ -27,6 +27,7 @@ class ConfigBuilder:
         be_cfg = self.cfg.get("backend", {})
         return {
             "provider": be_cfg.get("provider", "claude"),
+            "http_spec": be_cfg.get("http_spec"),
             "model": be_cfg.get("model", "sonnet"),
             "workdir": be_cfg.get("workdir", str(self.project_root)),
             "startup_timeout": be_cfg.get("startup_timeout", 15),
@@ -43,8 +44,14 @@ class ConfigBuilder:
             hash_threshold=ss["hash_threshold"],
         )
 
+    def create_context(self):
+        """Candidate materials: resume, vacancy, knowledge base."""
+        from interview_context import InterviewContext
+        return InterviewContext.from_config(self.cfg, self.project_root)
+
     def create_llm_session(self) -> LLMSession:
         """Create LLMSession with config."""
+        from conversation import Conversation
         be = self.get_backend_config()
         return LLMSession(
             provider=be["provider"],
@@ -53,6 +60,10 @@ class ConfigBuilder:
             startup_timeout=be["startup_timeout"],
             response_timeout=be["response_timeout"],
             codex_provider_spec=be["codex_provider_spec"],
+            http_spec=be["http_spec"],
+            context=self.create_context(),
+            conversation=Conversation(),
+            prompt_config=self.cfg.get("prompt") or {},
         )
 
     def create_audio_capture(
