@@ -52,7 +52,7 @@ OverlayWindow                          provisional draft → final success or er
 | `session_record.py` | the interview as a Markdown+JSONL document, debrief prompt |
 | `hotkeys.py` | X11 `XGrabKey` manager with a Qt-shortcut fallback |
 | `control.py`, `ghostctl.py` | Unix-socket command channel for Wayland and scripts |
-| `overlay_window.py` | overlay, controls, caption, pace, stealth, exclude rect |
+| `overlay_window.py` | overlay, glass themes (`overlay.theme`: liquid/light/dark) and the KWin blur request, controls, caption, pace, stealth, exclude rect |
 | `selftest.py` | local readiness report without spending a model request |
 | `config_helper.py` | builds context, backend and session from a config dict |
 
@@ -177,7 +177,7 @@ cached `base` measured 0/5 semantic stems on synthetic speech.
 
 ## Verification status
 
-The offline suite (356 tests, 1 skip) uses real local subprocesses, a real local SSE
+The offline suite (362 tests, 1 skip) uses real local subprocesses, a real local SSE
 HTTP server, synthetic CLI/STT backends, controlled capture and an actual offscreen
 Qt event queue. It covers gate timing, queue and interruption, cancellation, route
 and model fallback, resource ownership, retrieval, records, overlay controls and the

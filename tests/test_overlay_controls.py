@@ -414,3 +414,100 @@ def test_named_keys_are_parsed_the_way_xlib_spells_them(qt_app):
     assert Hotkeys._parse("Ctrl+Shift+F12") is not None
     assert Hotkeys._parse("Ctrl+Shift+S")[0] == ord("S")
     assert Hotkeys._parse("Ctrl+Shift+НеКлавиша") is None
+
+
+# ── the glass look (26.11.2026) ──
+
+def _close(window):
+    window._quit_close = True
+    window.close()
+
+
+def test_only_the_run_button_that_applies_is_shown(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        assert not window._start.isHidden() and window._stop.isHidden()
+        window._start.setEnabled(True)
+        window._on_start()
+        assert window._start.isHidden() and not window._stop.isHidden()
+        window._on_stop()
+        # Until the worker confirms cleanup, Start is back in place but locked.
+        assert not window._start.isHidden() and window._stop.isHidden()
+        assert not window._start.isEnabled()
+    finally:
+        _close(window)
+
+
+def test_every_tool_on_the_bar_says_what_it_does(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        labels = [b.text().strip() for b in (window._snap_btn, window._hide_btn, window._settings)]
+        assert labels == ["Снимок", "Скрыть", "Настройки"]
+        assert window._ask_btn.accessibleName() == "Спросить"
+    finally:
+        _close(window)
+
+
+def test_an_unknown_theme_falls_back_to_the_default(overlay, qt_app):
+    assert overlay.theme("нет такой") is overlay.THEMES[overlay.DEFAULT_THEME]
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}, "overlay": {"theme": "dark"}})
+    try:
+        assert window._t is overlay.THEMES["dark"]
+    finally:
+        _close(window)
+
+
+def test_the_blur_region_stays_inside_the_rounded_glass(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        window.resize(800, 300)
+        body = window._body_rect()
+        rects = window._blur_rects()
+        assert rects
+        for x, y, w, h in rects:
+            assert x >= body.x() - 1 and y >= body.y() - 1
+            assert x + w <= body.right() + 1 and y + h <= body.bottom() + 1
+        # The corners are cut, so the outermost strips are narrower than the glass.
+        assert min(w for _, _, w, _ in rects) < body.width() - 10
+        # On a HiDPI screen the region is in device pixels.
+        assert window._blur_rects(2.0)[-1][2] == pytest.approx(2 * rects[-1][2], abs=1)
+    finally:
+        _close(window)
+
+
+def test_the_header_does_not_jump_when_the_state_changes(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        window.resize(1000, 284)
+        window.show()
+        qt_app.processEvents()
+        group = window._mode_btn.parentWidget()
+
+        def place():
+            qt_app.processEvents()
+            run = window._stop if window._stop.isVisible() else window._start
+            return group.geometry().getRect(), run.geometry().getRect(), window._input.geometry().getRect()
+
+        idle = place()
+        window._start.setEnabled(True)
+        window._on_start()
+        assert place() == idle, "Start → Stop moved the controls"
+        window._toggle_mode()
+        assert place() == idle, "Авто → Ручной moved the controls"
+        long_error = "Роутер не ответил: " + "очень длинное сообщение " * 20
+        window._status_lbl.setText(long_error)
+        assert place() == idle, "a long status pushed the controls"
+        assert window._status_lbl.text() == long_error, "the status keeps the whole message"
+        window._on_stop()
+    finally:
+        _close(window)
+
+
+def test_listening_replaces_the_start_hint(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        assert "Нажми" in window._answer_area.toPlainText()
+        window._on_status("listening")
+        assert "Слушаю" in window._answer_area.toPlainText()
+    finally:
+        _close(window)

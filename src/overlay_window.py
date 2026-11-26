@@ -1,25 +1,27 @@
 """
-overlay_window.py — Ghost overlay in a Glass OS / iOS aesthetic.
+overlay_window.py — Ghost overlay: a bar pinned to the bottom of the screen.
 
-Light frosted-glass bar pinned to the bottom of the screen:
-controls + answer + history. Tool and model selectors are data-driven from
-tools.yaml (see utils.load_tools).
+Header: status and the interview controls. Body: the answer. Then the typed
+question, and a quiet footer with the project, profile and pace. The look
+comes from one theme (overlay.theme in the config). Tool and model selectors
+are data-driven from tools.yaml (see utils.load_tools).
 """
 
 import logging
+import math
 import os
 import time
 from pathlib import Path
 from collections import deque
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, QSize, Slot, QTimer
+from PySide6.QtCore import QObject, Qt, QSize, Slot, QTimer, QRectF
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QLinearGradient, QBrush, QTextCursor,
-    QTextCharFormat, QKeySequence, QShortcut,
+    QTextCharFormat, QKeySequence, QShortcut, QPainterPath, QTextBlockFormat,
 )
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QApplication,
+    QWidget, QVBoxLayout, QHBoxLayout, QApplication, QSizePolicy, QFrame,
     QPushButton, QLabel, QTextEdit, QComboBox, QFileDialog, QLineEdit,
 )
 
@@ -35,30 +37,108 @@ logger = logging.getLogger("overlay")
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 # ── geometry ──
-WIN_HEIGHT = 250
+WIN_HEIGHT = 256          # the glass itself; the shadow adds a margin
 WIN_WIDTH_RATIO = 0.66
+WIN_MAX_WIDTH = 1180     # wider lines stop being readable at a glance
 WIN_MIN_WIDTH = 360
 WIN_MIN_HEIGHT = 130
 WIN_PADDING_BOTTOM = 16
-RADIUS = 24
 EDGE_DETECT_MARGIN = 8
 
-# ── Glass OS light palette ──
-GLASS_TOP = QColor(252, 252, 254, 208)     # frosted white (top of gradient)
-GLASS_BOTTOM = QColor(238, 239, 244, 196)  # subtle grey (bottom of gradient)
-GLASS_BORDER = QColor(255, 255, 255, 180)  # bright hairline
-GLASS_SHADOW = QColor(0, 0, 0, 28)         # faint outer hairline
+# ── themes ──
+# Apple-style materials. QPainter colours are #AARRGGBB, the rest go to style
+# sheets. KWin blurs what is behind the window, so "fill" tints a blurred
+# backdrop rather than covering raw content.
+SHADOW_MARGIN = 14
+TEXT_INSET = 8            # status, answer and field text share one left edge
+_SYSTEM_FONT = '"SF Pro Text", "Adwaita Sans", "Inter", "Noto Sans", sans-serif'
 
-ACCENT = "#0a84ff"      # iOS blue
-GREEN = "#34c759"       # iOS green
-RED = "#ff3b30"         # iOS red
-TEXT = "#1d1d1f"        # near-black
-TEXT_2 = "#6e6e73"      # iOS secondary grey
-CTRL_BG = "rgba(255,255,255,0.55)"
-CTRL_BG_HOVER = "rgba(255,255,255,0.85)"
-CTRL_BORDER = "rgba(0,0,0,0.08)"
-FONT = ('font-family: "SF Pro Display", "SF Pro Text", -apple-system, '
-        '"Inter", "Segoe UI", sans-serif;')
+THEMES = {
+    # Liquid Glass: almost clear, a specular rim, controls as glass capsules.
+    "liquid": {
+        "fill_top": "#7AFFFFFF", "fill_bottom": "#66FFFFFF",
+        "rim_top": "#FFFFFFFF", "rim_bottom": "#59FFFFFF", "rim_w": 1.6, "rim_diagonal": True,
+        "hairline": "#1F000000", "shadow_alpha": 60, "radius": 30,
+        "text": "#0B0B0F", "text_2": "#2C2C31", "text_3": "#48484E", "icon": "#1C1C1E",
+        "accent": "#007AFF", "accent_text": "#FFFFFF", "accent_fill": "rgba(0,122,255,0.88)", "button_rim": "rgba(255,255,255,0.70)",
+        "accent_press": "#0062CC",
+        "stop_bg": "rgba(255,59,48,0.88)", "stop_fg": "#FFFFFF", "stop_press": "rgba(215,0,21,0.95)",
+        "ok": "#1B7A35", "warn": "#9A4A00", "danger": "#C4000F",
+        "group_bg": "rgba(255,255,255,0.40)", "group_border": "rgba(255,255,255,0.90)",
+        "hover": "rgba(255,255,255,0.50)", "press": "rgba(255,255,255,0.75)",
+        "checked_bg": "rgba(255,255,255,0.95)", "checked_fg": "#0B0B0F",
+        "field_bg": "rgba(255,255,255,0.45)", "field_border": "rgba(255,255,255,0.90)",
+        "field_text": "#0B0B0F", "field_hint": "#3C3C43",
+        "answer_size": 16, "answer_weight": 500,
+        "selection": "#007AFF", "scroll": "rgba(0,0,0,0.25)",
+        "disabled_fg": "rgba(60,60,67,0.35)", "font": _SYSTEM_FONT,
+    },
+    # macOS light material: frosted, a bright top edge, dark text.
+    "light": {
+        "fill_top": "#D6FBFBFD", "fill_bottom": "#C4F0F0F4",
+        "rim_top": "#F2FFFFFF", "rim_bottom": "#40FFFFFF", "rim_w": 1.0, "rim_diagonal": False,
+        "hairline": "#26000000", "shadow_alpha": 70, "radius": 26,
+        "text": "#1D1D1F", "text_2": "#4E4E53", "text_3": "#7C7C82", "icon": "#3A3A3F",
+        "accent": "#007AFF", "accent_text": "#FFFFFF", "accent_fill": "#007AFF", "button_rim": "rgba(0,0,0,0)",
+        "accent_press": "#0062CC",
+        "stop_bg": "rgba(255,59,48,0.14)", "stop_fg": "#D70015", "stop_press": "rgba(255,59,48,0.24)",
+        "ok": "#248A3D", "warn": "#B25000", "danger": "#D70015",
+        "group_bg": "rgba(118,118,128,0.13)", "group_border": "rgba(0,0,0,0)",
+        "hover": "rgba(0,0,0,0.06)", "press": "rgba(0,0,0,0.12)",
+        "checked_bg": "#FFFFFF", "checked_fg": "#1D1D1F",
+        "field_bg": "rgba(255,255,255,0.72)", "field_border": "rgba(0,0,0,0.07)",
+        "field_text": "#1D1D1F", "field_hint": "#8E8E93",
+        "answer_size": 16, "answer_weight": 400,
+        "selection": "#007AFF", "scroll": "rgba(0,0,0,0.22)",
+        "disabled_fg": "rgba(60,60,67,0.30)", "font": _SYSTEM_FONT,
+    },
+    # macOS dark material: graphite glass, light text.
+    "dark": {
+        "fill_top": "#C2242427", "fill_bottom": "#B81A1A1C",
+        "rim_top": "#47FFFFFF", "rim_bottom": "#0FFFFFFF", "rim_w": 1.0, "rim_diagonal": False,
+        "hairline": "#80000000", "shadow_alpha": 110, "radius": 26,
+        "text": "#F5F5F7", "text_2": "#B4B4BA", "text_3": "#8E8E93", "icon": "#E5E5EA",
+        "accent": "#0A84FF", "accent_text": "#FFFFFF", "accent_fill": "#0A84FF", "button_rim": "rgba(0,0,0,0)",
+        "accent_press": "#0070E0",
+        "stop_bg": "rgba(255,69,58,0.22)", "stop_fg": "#FF6961", "stop_press": "rgba(255,69,58,0.34)",
+        "ok": "#30D158", "warn": "#FF9F0A", "danger": "#FF6961",
+        "group_bg": "rgba(118,118,128,0.24)", "group_border": "rgba(0,0,0,0)",
+        "hover": "rgba(255,255,255,0.08)", "press": "rgba(255,255,255,0.16)",
+        "checked_bg": "rgba(255,255,255,0.24)", "checked_fg": "#FFFFFF",
+        "field_bg": "rgba(255,255,255,0.08)", "field_border": "rgba(255,255,255,0.10)",
+        "field_text": "#F5F5F7", "field_hint": "#8E8E93",
+        "answer_size": 16, "answer_weight": 400,
+        "selection": "#0A84FF", "scroll": "rgba(255,255,255,0.28)",
+        "disabled_fg": "rgba(235,235,245,0.30)", "font": _SYSTEM_FONT,
+    },
+}
+DEFAULT_THEME = "liquid"
+
+
+def theme(name: str = "") -> dict:
+    """Unknown names fall back to the default instead of failing the overlay."""
+    return THEMES.get(str(name or "").strip().lower(), THEMES[DEFAULT_THEME])
+
+
+# Older callers import these names; they follow the default theme.
+ACCENT = THEMES[DEFAULT_THEME]["accent"]
+GREEN = THEMES[DEFAULT_THEME]["ok"]
+RED = THEMES[DEFAULT_THEME]["danger"]
+TEXT = THEMES[DEFAULT_THEME]["text"]
+TEXT_2 = THEMES[DEFAULT_THEME]["text_2"]
+
+class _ElidedLabel(QLabel):
+    """One-line status: a long message ends with … instead of a cut letter.
+
+    text() keeps the whole message; only the drawing is shortened.
+    """
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        rect = self.contentsRect()
+        shown = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        painter.drawText(rect, int(self.alignment()), shown)
 
 
 class _WorkerRelay(QObject):
@@ -143,7 +223,9 @@ class OverlayWindow(QWidget):
         self._hotkey_timer = None
         self._mode = "auto"
         self._mode_btn = None
+        self._blur_timer = None
         overlay_cfg = self._cfg.setdefault("overlay", {})
+        self._t = theme(overlay_cfg.get("theme"))
         self.setWindowTitle(str(overlay_cfg.get("title", "Ghost")))
         self.setWindowFlags(self._window_flags(str(overlay_cfg.get("stealth", "none"))))
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -182,11 +264,12 @@ class OverlayWindow(QWidget):
         if not s:
             return
         g = s.availableGeometry()
-        w = int(g.width() * WIN_WIDTH_RATIO)
-        h = WIN_HEIGHT
+        m = SHADOW_MARGIN
+        w = max(WIN_MIN_WIDTH, min(int(g.width() * WIN_WIDTH_RATIO), WIN_MAX_WIDTH)) + 2 * m
+        h = WIN_HEIGHT + 2 * m
         x = g.x() + (g.width() - w) // 2
-        y = g.y() + g.height() - h - WIN_PADDING_BOTTOM
-        self.setMinimumSize(WIN_MIN_WIDTH, WIN_MIN_HEIGHT)
+        y = g.y() + g.height() - h - WIN_PADDING_BOTTOM + m
+        self.setMinimumSize(WIN_MIN_WIDTH + 2 * m, WIN_MIN_HEIGHT + 2 * m)
         self.resize(w, h)
         self.move(x, y)
         logger.info(f"Overlay: {w}x{h}+{x}+{y}")
@@ -194,24 +277,176 @@ class OverlayWindow(QWidget):
     # ── UI ──
 
     def _build_ui(self):
+        t = self._t
+        m = SHADOW_MARGIN
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 14, 18, 12)
+        outer.setContentsMargins(m + 18, m + 12, m + 18, m + 12)
         outer.setSpacing(8)
 
-        # ── top row ──
-        top = QHBoxLayout()
+        # ── header: status on the left, the interview controls on the right ──
+        self._header = QWidget()
+        top = QHBoxLayout(self._header)
+        top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
 
+        self._status_lbl = _ElidedLabel(self._stt_badge())
+        self._status_lbl.setStyleSheet(
+            f"color: {t['text_2']}; font-size: 13px; font-weight: 600; font-family: {t['font']};"
+            f" padding-left: {TEXT_INSET}px;")
+        # A long error must not push the controls off the bar.
+        self._status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        top.addWidget(self._status_lbl, 1)
+
+        self._mode_btn = QPushButton()
+        self._mode_btn.setCheckable(True)
+        self._mode_btn.setFixedHeight(28)
+        self._mode_btn.setStyleSheet(self._segment_style())
+        self._mode_btn.setFixedWidth(self._widest(self._mode_btn, "Авто", "Ручной"))
+        self._mode_btn.clicked.connect(self._toggle_mode)
+        self._set_mode_ui(str(self._cfg.get("behavior", {}).get("mode", "auto")))
+
+        # Every tool says what it does: in an interview there is no time to
+        # hover for a tooltip.
+        self._snap_btn = self._tool_button(
+            "camera", "Снимок", "Снять экран к следующему ответу (Ctrl+Shift+S)", self._snap_now)
+        self._hide_btn = self._tool_button(
+            "eye-off", "Скрыть", "Скрыть оверлей (Ctrl+Shift+H)", self.toggle_hide)
+        self._settings = self._tool_button(
+            "gear", "Настройки", "Изменить инструменты (tools.yaml)", self._open_settings)
+
+        # One glass capsule holds the tools, like a toolbar group on macOS.
+        group = QWidget()
+        group.setObjectName("toolGroup")
+        group.setAttribute(Qt.WA_StyledBackground, True)
+        group.setStyleSheet(
+            f"#toolGroup {{ background: {t['group_bg']}; border: 1px solid {t['group_border']};"
+            f" border-radius: 17px; }}")
+        group.setFixedHeight(34)
+        tools = QHBoxLayout(group)
+        tools.setContentsMargins(3, 3, 3, 3)
+        tools.setSpacing(2)
+        for button in (self._mode_btn, self._snap_btn, self._hide_btn, self._settings):
+            tools.addWidget(button)
+        top.addWidget(group)
+        top.addSpacing(4)
+
+        # Start and stop share one place: only the one that applies is shown.
+        self._start = QPushButton(" Слушать")
+        self._start.setIcon(icon("play", t["accent_text"], 14))
+        self._start.setIconSize(QSize(14, 14))
+        self._start.setFixedHeight(34)
+        self._start.setToolTip("Начать слушать")
+        self._start.setStyleSheet(self._capsule_style(t["accent_fill"], t["accent_text"], t["accent_press"]))
+        self._start.clicked.connect(self._on_start)
+        top.addWidget(self._start)
+
+        self._stop = QPushButton(" Стоп")
+        self._stop.setIcon(icon("stop", t["stop_fg"], 14))
+        self._stop.setIconSize(QSize(14, 14))
+        self._stop.setFixedHeight(34)
+        self._stop.setEnabled(False)
+        self._stop.setToolTip("Остановить")
+        self._stop.setStyleSheet(self._capsule_style(t["stop_bg"], t["stop_fg"], t["stop_press"]))
+        self._stop.clicked.connect(self._on_stop)
+        top.addWidget(self._stop)
+        run_width = max(self._widest(self._start, self._start.text()),
+                        self._widest(self._stop, self._stop.text()))
+        self._start.setFixedWidth(run_width)
+        self._stop.setFixedWidth(run_width)
+
+        outer.addWidget(self._header)
+
+        # ── the answer sits on the glass itself: no box inside the box ──
+        self._answer_area = QTextEdit()
+        self._answer_area.setReadOnly(True)
+        self._answer_area.setFrameShape(QFrame.NoFrame)
+        self._answer_area.viewport().setAutoFillBackground(False)
+        self._answer_area.document().setDocumentMargin(0)
+        self._answer_area.setStyleSheet(f"""
+            QTextEdit {{
+                background: transparent; border: none;
+                padding: 0 4px 0 {TEXT_INSET}px;
+                font-size: {t['answer_size']}px; font-weight: {t['answer_weight']};
+                color: {t['text']}; font-family: {t['font']};
+                selection-background-color: {t['selection']}; selection-color: #ffffff;
+            }}
+            QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
+            QScrollBar::handle:vertical {{
+                background: {t['scroll']}; border-radius: 3px; min-height: 24px;
+            }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+        """)
+        self._answer_area.setHtml(self._welcome_html())
+        outer.addWidget(self._answer_area, 1)
+
+        # ── the typed question: a capsule field and a round send button ──
+        ask_row = QHBoxLayout()
+        ask_row.setSpacing(8)
+        self._input = QLineEdit()
+        self._input.setPlaceholderText("Вопрос или задача — Enter спрашивает, Esc прячет")
+        self._input.setMinimumHeight(34)
+        self._input.setStyleSheet(f"""
+            QLineEdit {{
+                background: {t['field_bg']}; border: 1px solid {t['field_border']};
+                border-radius: 17px; padding: 0 {TEXT_INSET - 1}px; color: {t['field_text']};
+                font-size: 14px; font-family: {t['font']};
+                selection-background-color: {t['selection']}; selection-color: #ffffff;
+            }}
+        """)
+        hint = self._input.palette()
+        hint.setColor(hint.ColorRole.PlaceholderText, QColor(t["field_hint"]))
+        self._input.setPalette(hint)
+        self._input.returnPressed.connect(self._ask_from_input)
+        ask_row.addWidget(self._input, 1)
+
+        self._ask_btn = QPushButton()
+        self._ask_btn.setIcon(icon("arrow-up", t["accent_text"], 16))
+        self._ask_btn.setIconSize(QSize(16, 16))
+        self._ask_btn.setFixedSize(34, 34)
+        self._ask_btn.setAccessibleName("Спросить")
+        self._ask_btn.setToolTip("Спросить сейчас (Enter, Ctrl+Enter)")
+        self._ask_btn.setStyleSheet(f"""
+            QPushButton {{ background: {t['accent_fill']}; border: 1px solid {t['button_rim']};
+                           border-radius: 17px; }}
+            QPushButton:pressed {{ background: {t['accent_press']}; }}
+        """)
+        self._ask_btn.clicked.connect(self._ask_from_input)
+        ask_row.addWidget(self._ask_btn)
+        outer.addLayout(ask_row)
+
+        # ── footer: quiet text buttons, what Ghost heard, the pace ──
+        footer = QHBoxLayout()
+        footer.setSpacing(2)
+
         wd = self._cfg.get("backend", {}).get("workdir", "")
-        self._folder_btn = QPushButton("  " + (self._short_path(wd) or "Проект"))
-        self._folder_btn.setIcon(icon("folder", TEXT_2, 17))
-        self._folder_btn.setIconSize(QSize(17, 17))
-        self._folder_btn.setStyleSheet(self._chip_style())
+        self._folder_btn = QPushButton(" " + (self._short_path(wd) or "Проект"))
+        self._folder_btn.setIcon(icon("folder", t["text_3"], 14))
+        self._folder_btn.setIconSize(QSize(14, 14))
+        self._folder_btn.setFixedHeight(24)
+        self._folder_btn.setStyleSheet(self._link_style())
         self._folder_btn.setToolTip(wd or "Выбрать папку проекта")
         self._folder_btn.clicked.connect(self._pick_folder)
-        top.addWidget(self._folder_btn)
 
-        top.addStretch()
+        self._profile_btn = QPushButton("Профиль")
+        self._profile_btn.setFixedHeight(24)
+        self._profile_btn.setStyleSheet(self._link_style())
+        self._profile_btn.setToolTip("Резюме и вакансия, по которым отвечают")
+        self._profile_btn.clicked.connect(self._pick_profile)
+
+        # Whether a screenshot may go with a question at all; the camera in
+        # the header takes one now.
+        self._scr = QPushButton(" Экран")
+        self._scr.setCheckable(True)
+        self._scr.setChecked(self._cfg.get("screenshot", {}).get("enabled", True))
+        self._scr.setIconSize(QSize(14, 14))
+        self._scr.setToolTip("Разрешить снимок экрана к вопросам по коду")
+        self._scr.setFixedHeight(24)
+        self._scr.setStyleSheet(self._link_style())
+        self._scr.toggled.connect(self._paint_scr)
+        self._paint_scr(self._scr.isChecked())
+        # The switch never changes width; the names that do come after it.
+        for button in (self._scr, self._folder_btn, self._profile_btn):
+            footer.addWidget(button)
 
         # Tool and model pickers belong to the CLI adapters. With the HTTP
         # profile the config already says which model answers, and a dropdown
@@ -220,201 +455,158 @@ class OverlayWindow(QWidget):
             self._tool = None
             self._model = None
         else:
-            self._build_backend_pickers(top)
+            self._build_backend_pickers(footer)
 
-        # screenshot toggle (pill)
-        self._scr = QPushButton()
-        self._scr.setCheckable(True)
-        self._scr.setChecked(self._cfg.get("screenshot", {}).get("enabled", True))
-        self._scr.setIcon(icon("camera", ACCENT if self._scr.isChecked() else "#8e8e93", 18))
-        self._scr.setIconSize(QSize(18, 18))
-        self._scr.setToolTip("Захват экрана для вопросов по коду")
-        self._scr.setStyleSheet(self._toggle_style())
-        self._scr.toggled.connect(
-            lambda on: self._scr.setIcon(icon("camera", ACCENT if on else "#8e8e93", 18)))
-        top.addWidget(self._scr)
-
-        # settings
-        self._settings = QPushButton()
-        self._settings.setIcon(icon("gear", TEXT_2, 18))
-        self._settings.setIconSize(QSize(18, 18))
-        self._settings.setToolTip("Изменить инструменты (tools.yaml)")
-        self._settings.setStyleSheet(self._icon_style())
-        self._settings.clicked.connect(self._open_settings)
-        top.addWidget(self._settings)
-
-        # start / stop
-        self._start = QPushButton()
-        self._start.setIcon(icon("play", "#ffffff", 16))
-        self._start.setIconSize(QSize(16, 16))
-        self._start.setToolTip("Начать слушать")
-        self._start.setStyleSheet(self._primary_style(ACCENT))
-        self._start.clicked.connect(self._on_start)
-        top.addWidget(self._start)
-
-        self._stop = QPushButton()
-        self._stop.setIcon(icon("stop", "#ffffff", 15))
-        self._stop.setIconSize(QSize(15, 15))
-        self._stop.setEnabled(False)
-        self._stop.setToolTip("Остановить")
-        self._stop.setStyleSheet(self._primary_style(RED))
-        self._stop.clicked.connect(self._on_stop)
-        top.addWidget(self._stop)
-
-        outer.addLayout(top)
-
-        # ── answer area ──
-        self._answer_area = QTextEdit()
-        self._answer_area.setReadOnly(True)
-        self._answer_area.setStyleSheet(f"""
-            QTextEdit {{
-                background: rgba(255,255,255,0.45);
-                border: 1px solid rgba(255,255,255,0.6);
-                border-radius: 16px; padding: 10px 12px;
-                font-size: 14px; color: {TEXT}; {FONT}
-            }}
-            QScrollBar:vertical {{ background: transparent; width: 6px; margin: 4px; }}
-            QScrollBar::handle:vertical {{
-                background: rgba(0,0,0,0.18); border-radius: 3px; min-height: 24px;
-            }}
-            QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-        """)
-        self._answer_area.setHtml(self._welcome_html())
-        outer.addWidget(self._answer_area, 1)
-
-        # ── what the interviewer said, and the typed question ──
-        caption_row = QHBoxLayout()
-        caption_row.setSpacing(8)
         self._caption = QLabel("")
-        self._caption.setStyleSheet(f"color: {TEXT_2}; font-size: 11px; {FONT}")
-        caption_row.addWidget(self._caption, 1)
+        self._caption.setStyleSheet(self._footer_text_style(t["text_3"]))
+        self._caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        footer.addSpacing(8)
+        footer.addWidget(self._caption, 1)
         self._pace_lbl = QLabel("")
-        self._pace_lbl.setStyleSheet(f"color: {GREEN}; font-size: 11px; {FONT}")
-        caption_row.addWidget(self._pace_lbl)
-        outer.addLayout(caption_row)
+        self._pace_lbl.setStyleSheet(self._footer_text_style(t["text_3"]))
+        footer.addWidget(self._pace_lbl)
+        outer.addLayout(footer)
 
-        ask_row = QHBoxLayout()
-        ask_row.setSpacing(8)
-        self._input = QLineEdit()
-        self._input.setPlaceholderText("Вопрос или задача — Enter спрашивает, Esc прячет")
-        self._input.setStyleSheet(f"""
-            QLineEdit {{
-                background: {CTRL_BG}; border: 1px solid {CTRL_BORDER};
-                border-radius: 13px; padding: 6px 12px; color: {TEXT};
-                font-size: 13px; {FONT}
-            }}
-        """)
-        self._input.returnPressed.connect(self._ask_from_input)
-        ask_row.addWidget(self._input, 1)
-
-        self._ask_btn = QPushButton("Спросить")
-        self._ask_btn.setStyleSheet(self._primary_style(GREEN))
-        self._ask_btn.setToolTip("Спросить сейчас (Ctrl+Enter)")
-        self._ask_btn.clicked.connect(self._ask_from_input)
-        ask_row.addWidget(self._ask_btn)
-        outer.addLayout(ask_row)
-
-        # ── status row ──
-        status_row = QHBoxLayout()
-        status_row.setSpacing(8)
-
-        self._mode_btn = QPushButton()
-        self._mode_btn.setCheckable(True)
-        self._mode_btn.setStyleSheet(self._toggle_style())
-        self._mode_btn.clicked.connect(self._toggle_mode)
-        status_row.addWidget(self._mode_btn)
-        self._set_mode_ui(str(self._cfg.get("behavior", {}).get("mode", "auto")))
-
-        self._snap_btn = QPushButton()
-        self._snap_btn.setIcon(icon("camera", "#8e8e93", 18))
-        self._snap_btn.setIconSize(QSize(18, 18))
-        self._snap_btn.setStyleSheet(self._icon_style())
-        self._snap_btn.setToolTip("Снять экран к следующему ответу (Ctrl+Shift+S)")
-        self._snap_btn.clicked.connect(self._snap_now)
-        status_row.addWidget(self._snap_btn)
-
-        self._hide_btn = QPushButton()
-        self._hide_btn.setIcon(icon("eye", "#8e8e93", 18))
-        self._hide_btn.setIconSize(QSize(18, 18))
-        self._hide_btn.setStyleSheet(self._icon_style())
-        self._hide_btn.setToolTip("Скрыть оверлей (Ctrl+Shift+H)")
-        self._hide_btn.clicked.connect(self.toggle_hide)
-        status_row.addWidget(self._hide_btn)
-
-        self._profile_btn = QPushButton("Профиль")
-        self._profile_btn.setStyleSheet(self._chip_style())
-        self._profile_btn.setToolTip("Резюме и вакансия, по которым отвечают")
-        self._profile_btn.clicked.connect(self._pick_profile)
-        status_row.addWidget(self._profile_btn)
-
-        self._status_lbl = QLabel(self._stt_badge())
-        self._status_lbl.setAlignment(Qt.AlignCenter)
-        self._status_lbl.setStyleSheet(f"color: {TEXT_2}; font-size: 11px; {FONT}")
-        status_row.addWidget(self._status_lbl, 1)
-        outer.addLayout(status_row)
-
+        self._sync_run_buttons()
         self._setup_hotkeys()
+
+    @staticmethod
+    def _widest(button: QPushButton, *texts: str) -> int:
+        """Width that fits every label the button will ever show."""
+        current = button.text()
+        button.ensurePolished()
+        widths = []
+        for text in texts:
+            button.setText(text if text.startswith(" ") or not current.startswith(" ") else " " + text)
+            widths.append(button.sizeHint().width())
+        button.setText(current)
+        return max(widths)
+
+    def _sync_run_buttons(self):
+        """One run button at a time: Start while idle, Stop while listening."""
+        running = self._stop.isEnabled()
+        self._start.setVisible(not running)
+        self._stop.setVisible(running)
+
+    def _paint_scr(self, on: bool):
+        self._scr.setIcon(icon("camera", self._t["accent"] if on else self._t["text_3"], 14))
+
+    def _tool_button(self, name: str, text: str, tip: str, slot) -> QPushButton:
+        button = QPushButton(" " + text)
+        button.setIcon(icon(name, self._t["icon"], 17))
+        button.setIconSize(QSize(17, 17))
+        button.setToolTip(tip)
+        button.setFixedHeight(28)
+        button.setStyleSheet(self._segment_style())
+        button.clicked.connect(slot)
+        return button
+
+    # ── blur behind the glass ──
+
+    def _schedule_blur(self):
+        if QApplication.platformName() != "xcb":
+            return
+        if self._blur_timer is None:
+            self._blur_timer = QTimer(self)
+            self._blur_timer.setSingleShot(True)
+            self._blur_timer.timeout.connect(self._apply_blur_behind)
+        self._blur_timer.start(40)
+
+    def _blur_rects(self, scale: float = 1.0) -> list:
+        """The rounded body as horizontal strips, the region format KWin reads."""
+        body = self._body_rect()
+        r = float(self._t["radius"])
+        x0, y0, w, h = body.x(), body.y(), body.width(), body.height()
+        rects = []
+        for row in range(int(r)):
+            dy = r - row - 0.5
+            inset = r - math.sqrt(max(r * r - dy * dy, 0.0))
+            rects.append((x0 + inset, y0 + row, w - 2 * inset, 1))
+            rects.append((x0 + inset, y0 + h - row - 1, w - 2 * inset, 1))
+        rects.append((x0, y0 + r, w, h - 2 * r))
+        return [(round(x * scale), round(y * scale), max(1, round(rw * scale)), max(1, round(rh * scale)))
+                for x, y, rw, rh in rects]
+
+    def _apply_blur_behind(self):
+        """Ask KWin to blur what is behind the glass (the hint KWindowEffects sets)."""
+        try:
+            from Xlib import Xatom
+            from Xlib.display import Display
+        except ImportError:
+            return
+        data = [value for rect in self._blur_rects(self.devicePixelRatioF()) for value in rect]
+        display = None
+        try:
+            display = Display()
+            window = display.create_resource_object("window", int(self.winId()))
+            atom = display.intern_atom("_KDE_NET_WM_BLUR_BEHIND_REGION")
+            window.change_property(atom, Xatom.CARDINAL, 32, data)
+            display.flush()
+        except Exception as error:   # no X server, no KWin: plain tint still works
+            logger.debug("blur behind unavailable: %s", error)
+        finally:
+            if display is not None:
+                display.close()
 
     # ── style helpers ──
 
-    def _chip_style(self):
+    def _segment_style(self):
+        t = self._t
         return f"""
             QPushButton {{
-                background: {CTRL_BG}; border: 1px solid {CTRL_BORDER};
-                border-radius: 13px; padding: 5px 12px; color: {TEXT};
-                font-size: 12px; font-weight: 500; {FONT}
+                background: transparent; border: none; border-radius: 14px;
+                padding: 5px 11px; color: {t['text']}; font-size: 13px; font-weight: 600;
+                font-family: {t['font']};
             }}
-            QPushButton:hover {{ background: {CTRL_BG_HOVER}; }}
+            QPushButton:hover {{ background: {t['hover']}; }}
+            QPushButton:pressed {{ background: {t['press']}; }}
+            QPushButton:checked {{ background: {t['checked_bg']}; color: {t['checked_fg']}; }}
         """
+
+    def _capsule_style(self, background, colour, pressed):
+        t = self._t
+        return f"""
+            QPushButton {{
+                background: {background}; border: 1px solid {t['button_rim']};
+                border-radius: 17px;
+                padding: 0 16px; color: {colour}; font-size: 13px; font-weight: 600;
+                font-family: {t['font']};
+            }}
+            QPushButton:pressed {{ background: {pressed}; }}
+            QPushButton:disabled {{ background: {t['group_bg']}; color: {t['disabled_fg']}; }}
+        """
+
+    def _link_style(self):
+        t = self._t
+        return f"""
+            QPushButton {{
+                background: transparent; border: none; border-radius: 9px;
+                padding: 0 {TEXT_INSET}px; color: {t['text_2']}; font-size: 12px; font-weight: 500;
+                font-family: {t['font']};
+            }}
+            QPushButton:hover {{ background: {t['hover']}; color: {t['text']}; }}
+            QPushButton:pressed {{ background: {t['press']}; }}
+            QPushButton:checked {{ color: {t['accent']}; }}
+        """
+
+    def _footer_text_style(self, color: str) -> str:
+        return f"color: {color}; font-size: 12px; font-family: {self._t['font']};"
 
     def _combo_style(self):
+        t = self._t
         return f"""
             QComboBox {{
-                background: {CTRL_BG}; border: 1px solid {CTRL_BORDER};
-                border-radius: 12px; padding: 5px 10px; color: {TEXT};
-                font-size: 12px; font-weight: 500; {FONT}
+                background: transparent; border: none; border-radius: 9px;
+                padding: 3px 8px; color: {t['text_2']}; font-size: 12px; font-weight: 500;
+                font-family: {t['font']};
             }}
-            QComboBox:hover {{ background: {CTRL_BG_HOVER}; }}
-            QComboBox::drop-down {{ border: none; width: 16px; }}
+            QComboBox:hover {{ background: {t['hover']}; }}
+            QComboBox::drop-down {{ border: none; width: 14px; }}
             QComboBox QAbstractItemView {{
-                background: #fbfbfd; color: {TEXT}; border: 1px solid {CTRL_BORDER};
-                border-radius: 12px; padding: 4px; outline: none;
-                selection-background-color: {ACCENT}; selection-color: white;
+                background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.12);
+                padding: 4px; outline: none;
+                selection-background-color: {t['selection']}; selection-color: white;
             }}
-        """
-
-    def _toggle_style(self):
-        return f"""
-            QPushButton {{
-                background: {CTRL_BG}; border: 1px solid {CTRL_BORDER};
-                border-radius: 13px; padding: 5px 9px; font-size: 13px; {FONT}
-            }}
-            QPushButton:hover {{ background: {CTRL_BG_HOVER}; }}
-            QPushButton:checked {{
-                background: rgba(10,132,255,0.18);
-                border: 1px solid rgba(10,132,255,0.5);
-            }}
-        """
-
-    def _icon_style(self):
-        return f"""
-            QPushButton {{
-                background: {CTRL_BG}; border: 1px solid {CTRL_BORDER};
-                border-radius: 13px; padding: 5px 9px; color: {TEXT_2};
-                font-size: 14px; {FONT}
-            }}
-            QPushButton:hover {{ background: {CTRL_BG_HOVER}; }}
-        """
-
-    def _primary_style(self, color):
-        return f"""
-            QPushButton {{
-                background: {color}; border: none; border-radius: 13px;
-                padding: 5px 14px; color: white; font-size: 13px;
-                font-weight: 600; {FONT}
-            }}
-            QPushButton:hover {{ background: {color}; }}
-            QPushButton:disabled {{ background: rgba(0,0,0,0.12); color: rgba(0,0,0,0.3); }}
         """
 
     # ── content helpers ──
@@ -426,9 +618,10 @@ class OverlayWindow(QWidget):
         p = p.rstrip("/")
         return "…/" + "/".join(p.split("/")[-2:]) if p.count("/") > 2 else p
 
-    def _welcome_html(self):
-        return (f'<p style="color:{ACCENT};text-align:center;font-size:14px;">'
-                f'✦ Готово — нажми ▶, чтобы слушать</p>')
+    def _welcome_html(self, listening: bool = False):
+        hint = ("Слушаю. Ответ появится здесь, как только прозвучит вопрос." if listening
+                else "Нажми «Слушать» — ответ появится здесь.")
+        return f'<p style="color:{self._t["text_3"]}; line-height:135%;">{hint}</p>'
 
     def _stt_badge(self):
         stt = "Groq ⚡" if os.environ.get("GROQ_API_KEY") else "локально"
@@ -521,7 +714,7 @@ class OverlayWindow(QWidget):
         start = self._cfg.get("backend", {}).get("workdir") or os.path.expanduser("~")
         d = QFileDialog.getExistingDirectory(self, "Папка проекта", start)
         if d:
-            self._folder_btn.setText("📁  " + self._short_path(d))
+            self._folder_btn.setText("  " + self._short_path(d))
             self._folder_btn.setToolTip(d)
             self._cfg.setdefault("backend", {})["workdir"] = d
 
@@ -621,6 +814,7 @@ class OverlayWindow(QWidget):
         self._worker.start()
         self._push_exclude_rect()
         self._stop.setEnabled(True)
+        self._sync_run_buttons()
 
     def _on_stop(self):
         if self._cleanup_failed:
@@ -632,6 +826,7 @@ class OverlayWindow(QWidget):
         self._close_control_socket()
         self._start.setEnabled(self._worker is None and not self._quit_close)
         self._stop.setEnabled(False)
+        self._sync_run_buttons()
         self._status_lbl.setText(self._stt_badge())
         self._answer_area.setHtml(self._welcome_html())
         self._has_content = False
@@ -650,6 +845,7 @@ class OverlayWindow(QWidget):
             self._stopping = True
             self._start.setEnabled(False)
             self._stop.setEnabled(False)
+            self._sync_run_buttons()
             self._on_error("Очистка ресурсов не завершена; перезапуск и выход заблокированы.")
             return
         self._cleanup_failed = False
@@ -660,6 +856,7 @@ class OverlayWindow(QWidget):
             self._worker_relay = None
         self._start.setEnabled(not self._quit_close)
         self._stop.setEnabled(False)
+        self._sync_run_buttons()
         if self._quit_close:
             self._finish_close()
 
@@ -667,7 +864,7 @@ class OverlayWindow(QWidget):
 
     def _on_question(self, text):
         self._status_lbl.setText("◐ Печатаю…")
-        self._append_answer(f"Q: {text}", color=TEXT_2)
+        self._append_answer(f"Q: {text}", color=self._t["text_2"])
         self._begin_answer_block()           # empty paragraph for live streaming
         self._got_chunks = False
         self._answer_pending = True
@@ -680,8 +877,16 @@ class OverlayWindow(QWidget):
         cur.movePosition(_CURSOR_END)
         if self._answer_area.toPlainText().strip():
             cur.insertBlock()
+        self._leading(cur)
         self._answer_start = cur.position()
         self._answer_area.setTextCursor(cur)
+
+    @staticmethod
+    def _leading(cur):
+        """Comfortable reading: 135% line height for answer paragraphs."""
+        block = QTextBlockFormat()
+        block.setLineHeight(135, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+        cur.mergeBlockFormat(block)
 
     def _on_answer_chunk(self, text):
         """A streamed token — append inline so the answer types out live."""
@@ -691,7 +896,7 @@ class OverlayWindow(QWidget):
         cur = self._answer_area.textCursor()
         cur.movePosition(_CURSOR_END)
         fmt = QTextCharFormat()
-        fmt.setForeground(QColor(TEXT))
+        fmt.setForeground(QColor(self._t["text"]))
         cur.insertText(text, fmt)
         self._answer_area.setTextCursor(cur)
         self._answer_area.ensureCursorVisible()
@@ -699,7 +904,7 @@ class OverlayWindow(QWidget):
     def _on_answer(self, text):
         if not self._answer_pending:
             return
-        self._replace_answer(text, TEXT)
+        self._replace_answer(text, self._t["text"])
         self._answer_pending = False
         self._status_lbl.setText(f"● Ответ · {time.strftime('%H:%M')}")
         self._history.append(text)
@@ -707,9 +912,9 @@ class OverlayWindow(QWidget):
 
     def _on_error(self, text):
         if self._answer_pending:
-            self._replace_answer(text, RED)
+            self._replace_answer(text, self._t["danger"])
         else:
-            self._append_answer(text, color=RED)
+            self._append_answer(text, color=self._t["danger"])
         self._answer_pending = False
         self._status_lbl.setText(f"● {text}")
 
@@ -725,7 +930,8 @@ class OverlayWindow(QWidget):
         self._answer_area.ensureCursorVisible()
         self._answer_start = None
 
-    def _append_answer(self, text, color=TEXT):
+    def _append_answer(self, text, color=None):
+        color = color or self._t["text"]
         if not self._has_content:            # drop the welcome placeholder
             self._answer_area.clear()
             self._has_content = True
@@ -733,6 +939,7 @@ class OverlayWindow(QWidget):
         cur.movePosition(_CURSOR_END)
         if self._answer_area.toPlainText().strip():
             cur.insertBlock()                # force a new paragraph (real line break)
+        self._leading(cur)
         fmt = QTextCharFormat()
         fmt.setForeground(QColor(color))
         cur.insertText(text, fmt)
@@ -742,6 +949,8 @@ class OverlayWindow(QWidget):
     def _on_status(self, s):
         if s == "listening":
             self._status_lbl.setText("● Слушаю…")
+            if not self._has_content:
+                self._answer_area.setHtml(self._welcome_html(listening=True))
 
     # ── interview controls ──
 
@@ -749,14 +958,14 @@ class OverlayWindow(QWidget):
         text = self._input.text().strip()
         worker = self._worker
         if worker is None:
-            self._status_lbl.setText("● Сначала нажми ▶ — я должен слушать интервью")
+            self._status_lbl.setText("● Сначала нажми ▶ Слушать — я должен слушать интервью")
             return
         ask = getattr(worker, "ask_now", None)
         if ask is None or not ask(text or None):
             self._status_lbl.setText("● Пока нечего спрашивать")
             return
         self._input.clear()
-        self._snap_btn.setIcon(icon("camera", "#8e8e93", 18))
+        self._snap_btn.setIcon(icon("camera", self._t["icon"], 17))
 
     def _snap_now(self):
         worker = self._worker
@@ -765,7 +974,7 @@ class OverlayWindow(QWidget):
             self._status_lbl.setText("● Снимок нужен во время интервью")
             return
         request()
-        self._snap_btn.setIcon(icon("camera", ACCENT, 18))
+        self._snap_btn.setIcon(icon("camera", self._t["accent"], 17))
         self._status_lbl.setText("● Снимок экрана пойдёт в следующий ответ")
 
     def _toggle_mode(self):
@@ -807,14 +1016,15 @@ class OverlayWindow(QWidget):
         self._caption.setText(f"Слышу: {short}")
 
     def _on_metrics(self, total_ms: int, first_ms: int):
-        if total_ms >= 4000:
-            colour = RED
-        elif total_ms >= 2000:
-            colour = "#ff9f0a"
+        # Colour tells about the first words, which is what the listener waits for.
+        if first_ms >= 4000:
+            colour = self._t["danger"]
+        elif first_ms >= 2500:
+            colour = self._t["warn"]
         else:
-            colour = GREEN
-        self._pace_lbl.setText(f"первый ответ {first_ms / 1000:.1f} с · всего {total_ms / 1000:.1f} с")
-        self._pace_lbl.setStyleSheet(f"color: {colour}; font-size: 11px; {FONT}")
+            colour = self._t["ok"]
+        self._pace_lbl.setText(f"● первый ответ {first_ms / 1000:.1f} с · всего {total_ms / 1000:.1f} с")
+        self._pace_lbl.setStyleSheet(self._footer_text_style(colour))
 
     def _on_record_saved(self, path: str):
         self._caption.setText(f"Запись: {Path(path).name}")
@@ -845,6 +1055,7 @@ class OverlayWindow(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._push_exclude_rect()
+        self._schedule_blur()
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -966,24 +1177,60 @@ class OverlayWindow(QWidget):
             self._hotkeys = None
         self._shortcuts.clear()
 
-    # ── frosted-glass background ──
+    # ── background ──
+
+    def _body_rect(self) -> QRectF:
+        m = SHADOW_MARGIN
+        return QRectF(self.rect()).adjusted(m, m, -m, -m)
 
     def paintEvent(self, e):
+        t = self._t
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        rect = self.rect().adjusted(1, 1, -1, -1)
+        body = self._body_rect()
+        radius = t["radius"]
+        glass = QPainterPath()
+        glass.addRoundedRect(body, radius, radius)
 
-        grad = QLinearGradient(0, 0, 0, rect.height())
-        grad.setColorAt(0.0, GLASS_TOP)
-        grad.setColorAt(1.0, GLASS_BOTTOM)
-        p.setBrush(QBrush(grad))
-        p.setPen(QPen(GLASS_SHADOW, 1))
-        p.drawRoundedRect(rect, RADIUS, RADIUS)
+        # Soft shadow: rings that fade outwards, kept off the glass itself so
+        # the tint over the blur stays clean.
+        outside = QPainterPath()
+        outside.addRect(QRectF(self.rect()))
+        p.save()
+        p.setClipPath(outside.subtracted(glass))
+        p.setPen(Qt.NoPen)
+        steps = SHADOW_MARGIN
+        for i in range(steps, 0, -1):
+            p.setBrush(QColor(0, 0, 0, max(1, t["shadow_alpha"] // steps)))
+            p.drawRoundedRect(body.adjusted(-i, -i + 4, i, i + 2), radius + i, radius + i)
+        p.restore()
 
-        # bright top highlight for the "glass" edge
+        fill = QLinearGradient(0, body.top(), 0, body.bottom())
+        fill.setColorAt(0.0, QColor(t["fill_top"]))
+        fill.setColorAt(1.0, QColor(t["fill_bottom"]))
+        p.fillPath(glass, QBrush(fill))
+
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(GLASS_BORDER, 1))
-        p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), RADIUS - 1, RADIUS - 1)
+        p.setPen(QPen(QColor(t["hairline"]), 1))
+        p.drawRoundedRect(body, radius, radius)
+
+        # The rim: light catching the edge of the material.
+        if t.get("rim_diagonal"):
+            rim = QLinearGradient(body.topLeft(), body.bottomRight())
+            rim.setColorAt(0.0, QColor(t["rim_top"]))
+            rim.setColorAt(0.45, QColor(t["rim_bottom"]))
+            rim.setColorAt(1.0, QColor(t["rim_top"]))
+        else:
+            rim = QLinearGradient(0, body.top(), 0, body.bottom())
+            rim.setColorAt(0.0, QColor(t["rim_top"]))
+            rim.setColorAt(1.0, QColor(t["rim_bottom"]))
+        inset = 0.5 + t["rim_w"] / 2
+        p.setPen(QPen(QBrush(rim), t["rim_w"]))
+        p.drawRoundedRect(body.adjusted(inset, inset, -inset, -inset), radius - inset, radius - inset)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_blur()
 
     # ── backward compat ──
 

@@ -96,9 +96,10 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest -q tests
 ruff check src tests
 ```
 
-356 tests, 1 skip: a real local SSE server, the request queue and cancellation,
-the question gate, BM25 retrieval, records, the overlay, the command socket and
-screenshots with the overlay cut out.
+362 tests, 1 skip: a real local SSE server, the request queue and cancellation,
+the question gate, BM25 retrieval, records, the overlay (including that its controls
+keep their place when the state changes), the command socket and screenshots with
+the overlay cut out.
 
 ## Privacy
 

@@ -63,6 +63,7 @@ overlay:
   opacity: 0.8
   position: "bottom-center"
   stealth: none                    # none | bypass
+  theme: liquid                    # liquid | light | dark — стекло; размытие под ним даёт KWin
   title: "Ghost"
 
 hotkeys:
