@@ -23,6 +23,20 @@ _SVG = {
 }
 
 
+def _icon_folder() -> str:
+    """A private folder of ours: the runtime dir, else ~/.cache — never a shared /tmp."""
+    import os
+    import stat
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = runtime if runtime else os.path.join(os.path.expanduser("~"), ".cache")
+    folder = os.path.join(base, "ghost-icons")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError(f"{folder} is not a directory of ours")
+    return folder
+
+
 def icon_file(name: str, color: str = "#1d1d1f") -> str:
     """The same icon as an SVG file, for style sheets that only take a url()."""
     import hashlib
@@ -30,12 +44,13 @@ def icon_file(name: str, color: str = "#1d1d1f") -> str:
     import tempfile
     body = _SVG[name].replace("{c}", color).replace("{f}", color)
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>'
-    folder = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "ghost-icons")
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    folder = _icon_folder()
     path = os.path.join(folder, hashlib.sha1(svg.encode()).hexdigest()[:16] + ".svg")
-    if not os.path.exists(path):
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(svg)
+    if not os.path.isfile(path) or os.path.islink(path):
+        handle, temporary = tempfile.mkstemp(dir=folder, suffix=".svg")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(svg)
+        os.replace(temporary, path)            # atomic: no half-written or planted file
     return path
 
 
