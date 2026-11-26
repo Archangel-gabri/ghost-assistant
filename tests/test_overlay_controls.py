@@ -414,7 +414,7 @@ def test_the_owner_can_force_the_pickers_back(overlay, qt_app):
 
 
 def test_named_keys_are_parsed_the_way_xlib_spells_them(qt_app):
-    from Xlib import XK
+    XK = pytest.importorskip("Xlib.XK", reason="python-xlib is not in the minimal CI set")
     from hotkeys import Hotkeys
 
     parsed = Hotkeys._parse("Ctrl+Return")
