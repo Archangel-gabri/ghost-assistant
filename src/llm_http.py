@@ -17,6 +17,7 @@ import os
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Callable, Iterable, Optional
 
@@ -31,6 +32,25 @@ MAX_IMAGE_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT = 20.0
 WIRE_APIS = ("chat", "responses", "anthropic")
 
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the Authorization header to whatever host it names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None                      # urllib turns the 3xx into an HTTPError
+
+
+def _redact(url: str) -> str:
+    """scheme://host:port/path — never the user:password or the query of a URL."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<unparsable url>"
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
 
 class HTTPConfigurationError(Exception):
     """The endpoint cannot be used as configured; nothing was sent."""
@@ -88,7 +108,7 @@ class HTTPBackend:
         self.image_mode = image_mode
         self.api_key = api_key
         self.user_agent = user_agent
-        self._opener = opener or urllib.request.build_opener()
+        self._opener = opener or urllib.request.build_opener(_NoRedirect())
         self.fallback_proxy = (fallback_proxy or "").strip() or None
         self._proxy_opener = proxy_opener
         self.fallback_models = [str(name).strip() for name in (fallback_models or [])
@@ -99,7 +119,7 @@ class HTTPBackend:
         if not self.fallback_proxy:
             return None
         if self._proxy_opener is None:
-            self._proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+            self._proxy_opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler(
                 {"http": self.fallback_proxy, "https": self.fallback_proxy}))
         return self._proxy_opener
 
@@ -248,7 +268,7 @@ class HTTPBackend:
     def _routes(self) -> list:
         routes = [(self._opener, "direct")]
         if self._fallback_opener() is not None:
-            routes.append((self._proxy_opener, f"proxy {self.fallback_proxy}"))
+            routes.append((self._proxy_opener, f"proxy {_redact(self.fallback_proxy)}"))
         return routes
 
     def _ask_model(self, model: str, payload: bytes, deadline: float, on_chunk, cancel):
@@ -279,7 +299,7 @@ class HTTPBackend:
                                  attempt + 1, label, type(failure).__name__)
             if len(routes) > 1 and label == "direct":
                 logger.warning("direct route to %s failed (%s) — trying %s",
-                               self.base_url, type(failure).__name__, routes[-1][1])
+                               _redact(self.base_url), type(failure).__name__, routes[-1][1])
         return None, failure or TimeoutError("no attempt ran"), streamed_characters
 
     @staticmethod
@@ -319,7 +339,11 @@ class HTTPBackend:
                     if len(raw) > MAX_RESPONSE_BYTES:
                         return "result", LLMResult("[http response_too_large]", "error"), False, 0
                     return "result", self._from_json(raw), False, 0
-                for line in response:
+                while True:
+                    # Bounded read: an endless line must not grow in memory.
+                    line = response.readline(MAX_RESPONSE_BYTES + 1)
+                    if not line:
+                        break
                     if cancel is not None and cancel.is_set():
                         return "result", LLMResult("[cancelled]", "cancelled"), got_first, len(deltas)
                     now = time.monotonic()
@@ -331,7 +355,8 @@ class HTTPBackend:
                         raise _ProtocolError()
                     seen += len(line)
                     if seen > MAX_RESPONSE_BYTES:
-                        return "result", LLMResult("[http response_too_large]", "error"), got_first
+                        return ("result", LLMResult("[http response_too_large]", "error"),
+                                got_first, len(deltas))
                     piece, final, closed, failed = _parse_event(line.decode("utf-8", "replace"))
                     if failed:
                         return "result", LLMResult(f"[http {failed}]", "error"), got_first, len(deltas)

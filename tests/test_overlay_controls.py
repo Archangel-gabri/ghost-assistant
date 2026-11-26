@@ -320,9 +320,18 @@ def test_a_remote_key_can_hide_and_show_the_overlay(overlay, qt_app, tmp_path):
 
 
 def test_the_socket_is_left_behind_when_the_interview_ends(overlay, qt_app, tmp_path):
+    # 26.11.2026: the channel lives as long as Ghost does (a second launch and the
+    # Wayland hotkeys need it); without an interview its commands still fail loudly.
     from control import send_command
     window, socket_path = remote(overlay, qt_app, tmp_path)
+    worker = window._worker
     window._on_stop()
+    window._on_worker_finished(worker)             # cleanup confirmed
+    state = send_command({"cmd": "status"}, path=str(socket_path), timeout=1.0)
+    assert state["ok"] is True and state["running"] is False
+    assert window._remote_snap()["ok"] is False
+    assert window._remote_ask("вопрос")["ok"] is False
+    window._quit()
     assert not socket_path.exists()
     assert send_command({"cmd": "status"}, path=str(socket_path), timeout=0.4)["ok"] is False
 
@@ -430,10 +439,13 @@ def test_only_the_run_button_that_applies_is_shown(overlay, qt_app):
         window._start.setEnabled(True)
         window._on_start()
         assert window._start.isHidden() and not window._stop.isHidden()
+        worker = window._worker
         window._on_stop()
         # Until the worker confirms cleanup, Start is back in place but locked.
         assert not window._start.isHidden() and window._stop.isHidden()
         assert not window._start.isEnabled()
+        window._on_worker_finished(worker)
+        assert window._start.isEnabled()
     finally:
         _close(window)
 
@@ -498,7 +510,9 @@ def test_the_header_does_not_jump_when_the_state_changes(overlay, qt_app):
         window._status_lbl.setText(long_error)
         assert place() == idle, "a long status pushed the controls"
         assert window._status_lbl.text() == long_error, "the status keeps the whole message"
+        worker = window._worker
         window._on_stop()
+        window._on_worker_finished(worker)  # a shown window that refuses to close blocks quit()
     finally:
         _close(window)
 

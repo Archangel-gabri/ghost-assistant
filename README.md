@@ -57,6 +57,8 @@ The KDE entry point uses `ghost-owner`, which injects the API key from
 On X11 Ghost grabs the keys itself. On Wayland the compositor keeps global keys
 away from X11 windows, so bind the keys to `ghostctl` (KDE: *Global Shortcuts →
 Command →* `python3 src/ghostctl.py snap`). Combos live in the `hotkeys` block.
+A second launch does not stack another overlay on top: it shows the Ghost that
+already runs (through the same socket) and exits.
 
 ## Routes and spare models
 
@@ -96,7 +98,7 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest -q tests
 ruff check src tests
 ```
 
-362 tests, 1 skip: a real local SSE server, the request queue and cancellation,
+370 tests, 1 skip: a real local SSE server, the request queue and cancellation,
 the question gate, BM25 retrieval, records, the overlay (including that its controls
 keep their place when the state changes), the command socket and screenshots with
 the overlay cut out.

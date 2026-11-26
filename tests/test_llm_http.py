@@ -345,6 +345,9 @@ class StubResponse:
     def __iter__(self):
         return iter(self._lines)
 
+    def readline(self, _limit=-1):
+        return self._lines.pop(0) if self._lines else b""
+
 
 def _reset():
     return urllib.error.URLError(ConnectionResetError("handshake dropped"))
@@ -386,6 +389,14 @@ class _DroppingResponse(StubResponse):
             if isinstance(value, BaseException):
                 raise value
             yield value
+
+    def readline(self, _limit=-1):
+        if not self._lines:
+            return b""
+        value = self._lines.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
 
 
 # ── the Happ proxy as a second route to the same router ──
@@ -467,3 +478,49 @@ def test_a_dead_primary_and_a_dead_fallback_report_the_last_failure():
     result = backend.stream(user_text="Все молчат?")
     assert result.status == "timeout"
     assert backend._opener.calls == 4
+
+
+# ── hardening (26.11.2026) ──
+
+def test_a_redirect_never_carries_the_key_to_another_host(make_server):
+    target = make_server(lambda h, body: _sse(h, _chat_deltas(["не должен был ответить"])))
+    target.headers = {}
+
+    def redirect(handler, _body):
+        handler.send_response(307)
+        handler.send_header("Location", f"{target.base_url}/chat/completions")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    source = make_server(redirect)
+    result = _backend(source.base_url).stream(system="s", history=[], user_text="вопрос")
+    assert result.status == "error"
+    assert "307" in str(result)
+    assert target.body is None, "the redirected request must not be sent"
+
+
+def test_logged_urls_lose_the_password_and_the_query():
+    from llm_http import _redact
+
+    assert _redact("http://user:secret@127.0.0.1:10809/v1?token=abc") == "http://127.0.0.1:10809/v1"
+    assert "secret" not in _redact("socks5://me:secret@proxy.local:1080")
+
+
+def test_an_oversized_stream_is_a_clean_error_not_a_crash(make_server, monkeypatch):
+    import llm_http
+
+    monkeypatch.setattr(llm_http, "MAX_RESPONSE_BYTES", 400)
+    server = make_server(lambda h, body: _sse(h, _chat_deltas(["слово "] * 40)))
+    result = _backend(server.base_url).stream(system="s", history=[], user_text="вопрос")
+    assert result.status == "error"
+    assert "response_too_large" in str(result)
+
+
+def test_an_endless_line_is_a_protocol_error(make_server, monkeypatch):
+    import llm_http
+
+    monkeypatch.setattr(llm_http, "MAX_RESPONSE_BYTES", 400)
+    server = make_server(lambda h, body: _sse(h, ["data: " + "x" * 2000]))
+    result = _backend(server.base_url).stream(system="s", history=[], user_text="вопрос")
+    assert result.status == "error"
+    assert "protocol_error" in str(result)

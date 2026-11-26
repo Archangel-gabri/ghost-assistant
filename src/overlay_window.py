@@ -823,7 +823,6 @@ class OverlayWindow(QWidget):
             self._generation += 1
             self._stopping = True
             self._worker.stop()
-        self._close_control_socket()
         self._start.setEnabled(self._worker is None and not self._quit_close)
         self._stop.setEnabled(False)
         self._sync_run_buttons()
@@ -1122,7 +1121,7 @@ class OverlayWindow(QWidget):
         from control import ControlSocket
         configured = (self._cfg.get("overlay") or {}).get("control_socket")
         socket_ = ControlSocket(
-            {"ask": self._remote_ask, "snap": self._snap_now, "hide": self.toggle_hide,
+            {"ask": self._remote_ask, "snap": self._remote_snap, "hide": self.toggle_hide,
              "mode": self._remote_mode, "status": self._remote_status},
             path=str(configured) if configured else None)
         started = socket_.start()
@@ -1137,8 +1136,19 @@ class OverlayWindow(QWidget):
         text = str(text).strip() if text else ""
         if text:
             self._input.setText(text)
+        if self._worker is None:
+            self._ask_from_input()                 # the overlay shows why
+            return {"ok": False, "sent": False, "error": "нет интервью: сначала «Слушать»"}
         self._ask_from_input()
-        return {"sent": bool(self._worker is not None)}
+        return {"sent": True}
+
+    def _remote_snap(self):
+        """Answer the caller honestly: a snapshot needs a running interview."""
+        armed = getattr(self._worker, "request_screenshot", None) is not None
+        self._snap_now()
+        if not armed:
+            return {"ok": False, "armed": False, "error": "снимок нужен во время интервью"}
+        return {"armed": True}
 
     def _remote_mode(self, mode):
         self._set_mode_ui(str(mode))
@@ -1162,7 +1172,7 @@ class OverlayWindow(QWidget):
         return state
 
     def _close_control_socket(self):
-        """No interview, no command channel: `ghostctl` must fail loudly instead."""
+        """Ghost is quitting: `ghostctl` must fail loudly instead of hanging."""
         if self._control is not None:
             self._control.close()
             self._control = None

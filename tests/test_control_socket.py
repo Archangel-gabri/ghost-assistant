@@ -224,3 +224,75 @@ def test_ghostctl_turns_words_into_commands(socket_path, commands, capsys):
 def test_ghostctl_reports_a_closed_laptop_honestly(tmp_path, capsys):
     assert ghostctl_main(["--socket", str(tmp_path / "nothing.sock"), "snap"]) == 1
     assert "error" in capsys.readouterr().out
+
+
+# ── hardening (26.11.2026) ──
+
+def test_without_a_runtime_dir_the_socket_goes_to_a_private_directory(monkeypatch, tmp_path):
+    from control import default_socket_path
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = default_socket_path()
+    assert not str(path).startswith("/tmp/ghost"), "never the shared /tmp"
+    assert path.parent == tmp_path / ".cache" / "ghost"
+
+
+def test_an_endless_reply_is_cut_instead_of_filling_memory(tmp_path):
+    from control import MAX_REPLY_BYTES
+
+    path = tmp_path / "flood.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(1)
+
+    def flood():
+        connection, _ = server.accept()
+        with connection:
+            connection.recv(1024)
+            try:
+                connection.sendall(b"x" * (MAX_REPLY_BYTES * 3))     # no newline, ever
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=flood, daemon=True)
+    thread.start()
+    try:
+        reply = send_command({"cmd": "status"}, path=str(path), timeout=3.0)
+        assert reply == {"ok": False, "error": "reply too large"}
+    finally:
+        server.close()
+        thread.join(timeout=3)
+
+
+def test_a_second_launch_shows_the_running_ghost_instead_of_a_copy(socket_path, capsys):
+    import main
+
+    state = {"hidden": True, "shown": 0}
+
+    def toggle():
+        state["hidden"] = not state["hidden"]
+        state["shown"] += 1
+
+    app = ControlSocket({"status": lambda: {"hidden": state["hidden"]}, "hide": toggle},
+                        path=str(socket_path))
+    assert app.start() == socket_path
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(main.show_running_ghost({"overlay": {"control_socket": str(socket_path)}})),
+        daemon=True)
+    thread.start()
+    try:
+        assert drain_until(app, count=1)
+        thread.join(timeout=3)
+        assert results == [True]
+        assert state == {"hidden": False, "shown": 1}
+        assert "уже запущен" in capsys.readouterr().err
+    finally:
+        app.close()
+
+
+def test_nothing_running_means_a_normal_start(socket_path):
+    import main
+
+    assert main.show_running_ghost({"overlay": {"control_socket": str(socket_path)}}) is False

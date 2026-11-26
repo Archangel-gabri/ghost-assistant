@@ -49,8 +49,26 @@ def load_config(path: Path = None) -> dict:
 # GUI mode
 # ---------------------------------------------------------------------------
 
+def show_running_ghost(cfg: dict) -> bool:
+    """A second launch brings the running Ghost forward instead of a copy on top."""
+    from control import send_command
+
+    configured = (cfg.get("overlay") or {}).get("control_socket")
+    path = str(configured) if configured else None
+    state = send_command({"cmd": "status"}, path=path, timeout=1.0)
+    if not state.get("ok"):
+        return False
+    if state.get("hidden"):
+        send_command({"cmd": "hide"}, path=path, timeout=3.0)   # hide toggles back
+    print("Ghost уже запущен — показал его окно.", file=sys.stderr)
+    return True
+
+
 def run_gui(cfg: dict) -> int:
     from overlay_window import OverlayWindow
+
+    if show_running_ghost(cfg):
+        return 0
 
     app = QApplication(sys.argv)
     app.setApplicationName("Ghost")

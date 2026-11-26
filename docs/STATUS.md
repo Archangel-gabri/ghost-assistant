@@ -14,7 +14,7 @@ records with debrief, a `ghostctl` command socket, and `--selftest`.
 
 | Check | Evidence |
 |---|---|
-| Offline gate | **362 passed / 1 skipped**, `ruff check src tests` clean, `git diff --check` clean. New suites: gate timing, HTTP transport against a real local SSE server, route/proxy/model fallback, interview flow with a fake session (metrics, interruption, records, on-demand capture, late CV pickup), overlay controls, command socket. |
+| Offline gate | **370 passed / 1 skipped**, `ruff check src tests` clean, `git diff --check` clean. New suites: gate timing, HTTP transport against a real local SSE server, route/proxy/model fallback, interview flow with a fake session (metrics, interruption, records, on-demand capture, late CV pickup), overlay controls, command socket. |
 | `--selftest` on the owner's laptop | Transport `http: gpt-6.2-sol`; endpoint answers in 1.1–3.6 s with 21 models; PipeWire monitor present; CV loaded (8038 chars); screenshot excludes the overlay region; hotkeys grabbed with an explicit Wayland caveat; ghostctl socket reported; record directory writable. |
 | Owner launcher | `ghost-owner --check` → `{"configuration_ready": true, "model_request": false}`; `--gui-smoke` → visible xcb window, no worker, capture off. The launcher now accepts the `http` provider (it previously only validated `codex`). |
 | End-to-end answer | `ghost-owner --once "Что ты знаешь про pytest?"` streamed a CV-grounded answer: first token 5536 ms, total 9527 ms. |

@@ -19,6 +19,7 @@ import logging
 import os
 import queue
 import socket
+import struct
 import threading
 from pathlib import Path
 from typing import Callable, Optional
@@ -30,8 +31,23 @@ MAX_REPLY_BYTES = 64 * 1024
 
 
 def default_socket_path() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-    return Path(runtime) / f"ghost-{os.getuid()}.sock"
+    # Never a shared /tmp: another user could squat the name there. Without a
+    # runtime dir the socket lives in a private directory of our own.
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    directory = Path(runtime) if runtime else Path.home() / ".cache" / "ghost"
+    return directory / f"ghost-{os.getuid()}.sock"
+
+
+def _peer_uid(connection: socket.socket) -> Optional[int]:
+    """The uid on the other end of an AF_UNIX connection (Linux), else None."""
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None:
+        return None
+    try:
+        raw = connection.getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i"))
+    except OSError:
+        return None
+    return struct.unpack("3i", raw)[1]
 
 
 class ControlSocket:
@@ -55,7 +71,7 @@ class ControlSocket:
         if self._started:
             return self._path
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError:
             return None
         if self._someone_is_listening():
@@ -97,6 +113,12 @@ class ControlSocket:
         self._server = self._thread = None
         self._started = False
         if server is not None:
+            # close() alone does not wake a thread blocked in accept(); shutdown()
+            # does, so quitting never waits for the accept timeout.
+            try:
+                server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 server.close()
             except OSError:
@@ -167,6 +189,10 @@ class ControlSocket:
     def _handle(self, connection: socket.socket) -> None:
         """Read one command. The reply closes the socket — queued or not."""
         connection.settimeout(1.0)
+        peer = _peer_uid(connection)
+        if peer is not None and peer != os.getuid():
+            self._answer(connection, {"ok": False, "error": "not the owner of this Ghost"})
+            return
         try:
             raw = connection.recv(MAX_COMMAND_BYTES)
         except OSError:
@@ -223,18 +249,28 @@ class ControlSocket:
 def send_command(request: dict, path: Optional[str] = None, timeout: float = 2.0) -> dict:
     """Client side, used by ghostctl."""
     target = Path(path) if path else default_socket_path()
+    try:
+        if target.stat().st_uid != os.getuid():
+            return {"ok": False, "error": "the socket belongs to another user"}
+    except OSError as error:
+        return {"ok": False, "error": f"{type(error).__name__}: {error}"}
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.settimeout(timeout)
     try:
         connection.connect(str(target))
+        peer = _peer_uid(connection)
+        if peer is not None and peer != os.getuid():
+            return {"ok": False, "error": "the socket belongs to another user"}
         connection.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
-        chunks = []
-        while b"\n" not in b"".join(chunks):
-            piece = connection.recv(MAX_REPLY_BYTES)
+        received = bytearray()
+        while b"\n" not in received and len(received) <= MAX_REPLY_BYTES:
+            piece = connection.recv(MAX_REPLY_BYTES + 1 - len(received))
             if not piece:
                 break
-            chunks.append(piece)
-        payload = b"".join(chunks).split(b"\n", 1)[0]
+            received += piece
+        if b"\n" not in received and len(received) > MAX_REPLY_BYTES:
+            return {"ok": False, "error": "reply too large"}
+        payload = bytes(received).split(b"\n", 1)[0]
         if not payload:
             return {"ok": False, "error": "no reply from Ghost"}
         return json.loads(payload.decode("utf-8", "replace"))

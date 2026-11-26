@@ -177,7 +177,7 @@ cached `base` measured 0/5 semantic stems on synthetic speech.
 
 ## Verification status
 
-The offline suite (362 tests, 1 skip) uses real local subprocesses, a real local SSE
+The offline suite (370 tests, 1 skip) uses real local subprocesses, a real local SSE
 HTTP server, synthetic CLI/STT backends, controlled capture and an actual offscreen
 Qt event queue. It covers gate timing, queue and interruption, cancellation, route
 and model fallback, resource ownership, retrieval, records, overlay controls and the
