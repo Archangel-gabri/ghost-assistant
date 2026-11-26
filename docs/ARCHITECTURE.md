@@ -130,8 +130,9 @@ wait in the GUI. Restart and quit require confirmed cleanup, not merely
 
 ## Screen, stealth and the command socket
 
-Screenshots are on demand only: 📸, `Ctrl+Shift+S` or `ghostctl snap` set a flag, and
-the next request grabs one frame. The grabber downscales to 1568 px on the long edge,
+Screenshots are on demand only: «Снимок», `Ctrl+Shift+S` or `ghostctl snap` set the
+flag and ask at once (the typed question, or a stock «what is on the screen» one), so
+that request grabs one frame. The grabber downscales to 1568 px on the long edge,
 writes fast PNG, and blanks the overlay's own rectangle so Ghost never reads its own
 previous answer. `overlay.stealth: bypass` sets `X11BypassWindowManagerHint`, which
 removes the window from the window list and the compositor's switcher.
@@ -140,9 +141,15 @@ Under Wayland an X11 grab of foreign windows is black (measured 2026-11-23: a fr
 of the live overlay came back all black), so `screenshot.wayland: auto` asks KWin's
 `org.kde.KWin.ScreenShot2.CaptureArea` over D-Bus — the caller hands over a pipe and
 KWin writes PNG into it. KDE answers that with a screen-record permission; when it is
-not granted the call reports `The process is not authorized to take a screenshot` and
-Ghost falls back to `mss`. A frame with no detail is never sent to the model as if it
-were a picture. `--snapshot out.png` renders the overlay (demo text, no model, no
+not granted (or hands back a blank frame, measured 2026-11-26) Ghost runs Spectacle,
+which KWin trusts with the screen. A black `mss` frame on Wayland raises instead of
+being sent: the model would describe nothing with confidence.
+
+`overlay.hide_from_capture` (default on) keeps the overlay out of screen sharing on
+KDE: a one-shot KWin script sets `excludeFromCapture` on the window with Ghost's pid
+(`kwin_exclude.py`), again after every show because an override-redirect window is a
+new KWin object each time it maps. Measured on Plasma 6.8.3: with the flag a Spectacle
+frame had no overlay at its run button; with the flag cleared the button was there. `--snapshot out.png` renders the overlay (demo text, no model, no
 audio) for documentation and bug reports.
 
 The tool and model dropdowns belong to the CLI adapters. With `provider: http` they
@@ -177,7 +184,7 @@ cached `base` measured 0/5 semantic stems on synthetic speech.
 
 ## Verification status
 
-The offline suite (370 tests, 1 skip) uses real local subprocesses, a real local SSE
+The offline suite (383 tests, 1 skip) uses real local subprocesses, a real local SSE
 HTTP server, synthetic CLI/STT backends, controlled capture and an actual offscreen
 Qt event queue. It covers gate timing, queue and interruption, cancellation, route
 and model fallback, resource ownership, retrieval, records, overlay controls and the

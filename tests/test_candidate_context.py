@@ -216,3 +216,51 @@ def test_garbage_exclude_values_are_ignored(tmp_path):
         grabber.set_exclude_rect(value)
     assert grabber._exclude is None
     grabber.close()
+
+
+# ── Wayland: Spectacle as the second route, never a black frame (26.11.2026) ──
+
+def _busy_png(width=800, height=600) -> bytes:
+    import io
+    import random
+    rnd = random.Random(1)
+    img = Image.new("RGB", (width, height))
+    img.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                 for _ in range(width * height)])
+    buffer = io.BytesIO()
+    img.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def test_when_kwin_refuses_spectacle_takes_the_screen(tmp_path, monkeypatch):
+    import screen_monitor
+
+    monkeypatch.setattr(screen_monitor.kwin_capture, "supported", lambda: True)
+    monkeypatch.setattr(screen_monitor.kwin_capture, "capture_area", lambda region, transport=None: None)
+    monkeypatch.setattr(screen_monitor, "shutil", SimpleNamespace(which=lambda name: "/usr/bin/" + name))
+    frame = _busy_png()
+
+    def fake_run(argv, **_kwargs):
+        Path(argv[argv.index("--output") + 1]).write_bytes(frame)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(screen_monitor.subprocess, "run", fake_run)
+    grabber = ScreenGrabber(output_path=str(tmp_path / "s.png"), spectacle="spectacle")
+    grabber._sct = FakeCapture()
+    path = grabber.grab_force()
+    assert grabber.backend == "spectacle"
+    assert Image.open(path).size == (800, 600)
+    grabber.close()
+
+
+def test_a_black_wayland_frame_is_refused_not_sent(tmp_path, monkeypatch):
+    import pytest
+    import screen_monitor
+
+    monkeypatch.setattr(screen_monitor.kwin_capture, "supported", lambda: True)
+    monkeypatch.setattr(screen_monitor.kwin_capture, "capture_area", lambda region, transport=None: None)
+    grabber = ScreenGrabber(output_path=str(tmp_path / "b.png"))     # no Spectacle
+    grabber._sct = FakeCapture(colour=(0, 0, 0))
+    with pytest.raises(RuntimeError, match="black"):
+        grabber.grab_force()
+    grabber.close()

@@ -104,6 +104,8 @@ class PipelineWorker(QThread):
                     hash_threshold=ss_cfg.get("hash_threshold", 5),
                     max_side=int(ss_cfg.get("max_side", 1568)),
                     wayland=str(ss_cfg.get("wayland", "auto")),
+                    # Under Wayland KWin refuses us but lets Spectacle take the screen.
+                    spectacle="spectacle" if ss_cfg.get("spectacle", True) else None,
                 )
             if self._stop_event.is_set():
                 return

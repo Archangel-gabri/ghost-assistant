@@ -525,3 +525,114 @@ def test_listening_replaces_the_start_hint(overlay, qt_app):
         assert "Слушаю" in window._answer_area.toPlainText()
     finally:
         _close(window)
+
+
+# ── settings, snapshot and blur (26.11.2026, second pass) ──
+
+def test_the_blur_region_has_no_gaps_on_a_125_percent_screen(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        window.resize(1208, 284)
+        rects = sorted(window._blur_rects(1.25), key=lambda r: r[1])
+        rows = []
+        for _x, y, _w, h in rects:
+            rows.extend(range(y, y + h))
+        assert rows == list(range(rows[0], rows[-1] + 1)), "every device row is blurred exactly once"
+    finally:
+        _close(window)
+
+
+def test_settings_open_in_place_of_the_answer_and_close_again(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        assert window._pages.currentIndex() == 0
+        window._settings.click()
+        assert window._pages.currentIndex() == 1 and window._settings.isChecked()
+        window._settings.click()
+        assert window._pages.currentIndex() == 0 and not window._settings.isChecked()
+    finally:
+        _close(window)
+
+
+def test_choosing_a_model_changes_only_the_model_and_is_remembered(overlay, qt_app, tmp_path):
+    profile = {"backend": dict(HTTP_PROFILE["backend"], http_spec=dict(HTTP_PROFILE["backend"]["http_spec"])),
+               "overlay": {"control_socket": str(tmp_path / "m.sock")}}
+    window = overlay.OverlayWindow(profile)
+    try:
+        assert window._model_btn.text() == "Модель: gpt-6.2-sol"
+        window._on_models(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna"])
+        index = window._http_model.findText("gpt-6-luna")
+        window._http_model.setCurrentIndex(index)
+        window._choose_http_model(index)
+        assert window._cfg["backend"]["model"] == "gpt-6-luna"
+        assert window._cfg["backend"]["http_spec"] == HTTP_PROFILE["backend"]["http_spec"]
+        assert window._model_btn.text() == "Модель: gpt-6-luna"
+    finally:
+        _close(window)
+    again = overlay.OverlayWindow({"backend": dict(HTTP_PROFILE["backend"]),
+                                   "overlay": {"control_socket": str(tmp_path / "m2.sock")}})
+    try:
+        assert again._cfg["backend"]["model"] == "gpt-6-luna", "the choice survives a restart"
+    finally:
+        _close(again)
+
+
+def test_the_mode_segments_and_the_header_switch_agree(overlay, qt_app):
+    window = make(overlay, qt_app)
+    try:
+        assert window._mode_auto_seg.isChecked() and not window._mode_manual_seg.isChecked()
+        window._mode_manual_seg.click()
+        assert window._mode_btn.text() == "Ручной" and window._worker.modes[-1] == "manual"
+        window._toggle_mode()
+        assert window._mode_auto_seg.isChecked() and window._mode_btn.text() == "Авто"
+    finally:
+        worker = window._worker
+        window._on_stop()
+        window._on_worker_finished(worker)
+        _close(window)
+
+
+def test_the_snapshot_button_asks_about_the_screen_at_once(overlay, qt_app):
+    window = make(overlay, qt_app)
+    try:
+        window._snap_btn.click()
+        assert window._worker.snaps == 1
+        assert window._worker.asked[-1] == overlay.SNAP_QUESTION
+        window._input.setText("Что не так с этим запросом?")
+        window._snap_btn.click()
+        assert window._worker.asked[-1] == "Что не так с этим запросом?"
+        assert window._input.text() == ""
+    finally:
+        worker = window._worker
+        window._on_stop()
+        window._on_worker_finished(worker)
+        _close(window)
+
+
+def test_the_footer_says_what_its_buttons_are(overlay, qt_app):
+    window = overlay.OverlayWindow({"backend": {"provider": "http", "model": "gpt-6.2-sol",
+                                                "workdir": ""}})
+    try:
+        assert window._profile_btn.text() == "Резюме: не выбрано"
+        assert window._model_btn.text() == "Модель: gpt-6.2-sol"
+        assert window._folder_btn.isHidden(), "an HTTP model never reads the project folder"
+    finally:
+        _close(window)
+
+
+def test_the_capture_switch_is_saved_and_reaches_kwin(overlay, qt_app, monkeypatch):
+    import kwin_exclude
+
+    calls = []
+    monkeypatch.setattr(kwin_exclude, "supported", lambda: True)
+    monkeypatch.setattr(kwin_exclude, "set_excluded_async", lambda flag=True: calls.append(flag))
+    monkeypatch.setattr(overlay.QApplication, "platformName", staticmethod(lambda: "xcb"))
+    window = overlay.OverlayWindow({"backend": {"workdir": ""}})
+    try:
+        assert window._capture_switch.isChecked(), "hidden from the call by default"
+        window._capture_switch.click()
+        assert calls[-1] is False and overlay.load_choices()["hide_from_capture"] is False
+        window._capture_switch.click()
+        assert calls[-1] is True
+    finally:
+        _close(window)

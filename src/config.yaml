@@ -8,6 +8,7 @@ screenshot:
   monitor: 0
   hash_threshold: 5
   max_side: 1568
+  spectacle: true                  # Wayland: если KWin не отдаёт кадр, снимает Spectacle
 
 # LLM backend selection
 backend:
@@ -64,6 +65,7 @@ overlay:
   position: "bottom-center"
   stealth: none                    # none | bypass
   theme: liquid                    # liquid | light | dark — стекло; размытие под ним даёт KWin
+  hide_from_capture: true          # KDE: окна нет на демонстрации экрана и в скриншотах
   title: "Ghost"
 
 hotkeys:

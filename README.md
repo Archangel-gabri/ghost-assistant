@@ -22,10 +22,15 @@ the dialogue and knows your CV. Linux, Python 3, PySide6/Qt 6.
   so "and in more detail?" works.
 - **Knows the candidate**: CV, vacancy and your notes, retrieved per question with
   BM25 and light stemming instead of dumping the whole CV into the prompt.
-- **Looks at the screen only when asked** (📸 or `Ctrl+Shift+S`) and cuts its own
-  overlay out of the capture so it never reads its own previous answer.
-- **Hides itself**: `overlay.stealth: bypass` removes the window from the window
-  list and the compositor's switcher; `ghostctl hide` toggles it.
+- **Looks at the screen only when asked**: «Снимок» (or `Ctrl+Shift+S`) takes the
+  screen and asks about it at once; a question typed in the field goes with it.
+- **Is not in the screen share**: on KDE Plasma 6 the overlay sets KWin's
+  *exclude from capture* flag, so Zoom, Meet and screenshots do not see it while you
+  do (`overlay.hide_from_capture`, on by default). `overlay.stealth: bypass` also
+  removes it from the window list; `ghostctl hide` hides it from you as well.
+- **Settings in the window**: the model (the list comes from the endpoint), Auto or
+  Manual answers, a screenshot with every question, hiding from the share, CV and
+  vacancy. Choices are kept in `$XDG_STATE_HOME/ghost/choices.json`.
 - **Writes the interview down** to `records/` and analyses it afterwards with
   `--debrief`.
 - **Checks itself in two seconds**: `./run.sh --selftest` reports transport, model
@@ -50,7 +55,7 @@ The KDE entry point uses `ghost-owner`, which injects the API key from
 |---|---|---|
 | Answer the last heard question now | `Ctrl+Enter` | `ghostctl ask` |
 | Answer what you typed in the field | Enter in the field | `ghostctl ask "text"` |
-| Attach a screenshot to the next answer | `Ctrl+Shift+S` | `ghostctl snap` |
+| Screenshot and an answer about it | `Ctrl+Shift+S` | `ghostctl snap` |
 | Hide / show the overlay | `Ctrl+Shift+H` | `ghostctl hide` |
 | Manual ⇄ Auto | `Ctrl+Shift+A` | `ghostctl mode manual` |
 
@@ -86,9 +91,9 @@ small model is the current target; the `base` model measured 0/5 semantic stems.
 ## Screenshots under Wayland
 
 On X11 the capture is `mss`. Under Wayland an X11 grab of foreign windows is black,
-so Ghost asks KWin (`org.kde.KWin.ScreenShot2`, requires `jeepney`); KDE answers that
-with a screen-record permission — grant it in *System Settings → Privacy*, or set
-`screenshot.wayland: mss` on an X11 session. `--snapshot out.png` renders the overlay
+so Ghost asks KWin (`org.kde.KWin.ScreenShot2`, requires `jeepney`); when KWin hands
+back nothing or a blank frame, Spectacle takes the screen (`screenshot.spectacle`, on
+by default). A black frame is refused instead of being sent to the model. `--snapshot out.png` renders the overlay
 for docs and bug reports.
 
 ## Tests
@@ -98,7 +103,7 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest -q tests
 ruff check src tests
 ```
 
-370 tests, 1 skip: a real local SSE server, the request queue and cancellation,
+383 tests, 1 skip: a real local SSE server, the request queue and cancellation,
 the question gate, BM25 retrieval, records, the overlay (including that its controls
 keep their place when the state changes), the command socket and screenshots with
 the overlay cut out.

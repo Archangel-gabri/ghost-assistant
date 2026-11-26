@@ -7,26 +7,29 @@ comes from one theme (overlay.theme in the config). Tool and model selectors
 are data-driven from tools.yaml (see utils.load_tools).
 """
 
+import json
 import logging
 import math
 import os
+import threading
 import time
 from pathlib import Path
 from collections import deque
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, QSize, Slot, QTimer, QRectF
+from PySide6.QtCore import QObject, Qt, QSize, Slot, QTimer, QRectF, Signal
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QLinearGradient, QBrush, QTextCursor,
     QTextCharFormat, QKeySequence, QShortcut, QPainterPath, QTextBlockFormat,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QApplication, QSizePolicy, QFrame,
+    QStackedWidget, QGridLayout, QAbstractButton,
     QPushButton, QLabel, QTextEdit, QComboBox, QFileDialog, QLineEdit,
 )
 
 from utils import load_tools
-from icons import icon
+from icons import icon, icon_file
 from cli_contract import CLIContractError, codex_isolation_args
 
 # В Qt6 перечисление переехало внутрь QTextCursor.MoveOperation. Держим ссылку
@@ -66,7 +69,7 @@ THEMES = {
         "ok": "#1B7A35", "warn": "#9A4A00", "danger": "#C4000F",
         "group_bg": "rgba(255,255,255,0.40)", "group_border": "rgba(255,255,255,0.90)",
         "hover": "rgba(255,255,255,0.50)", "press": "rgba(255,255,255,0.75)",
-        "checked_bg": "rgba(255,255,255,0.95)", "checked_fg": "#0B0B0F",
+        "checked_bg": "rgba(0,122,255,0.20)", "checked_fg": "#0050C8",
         "field_bg": "rgba(255,255,255,0.45)", "field_border": "rgba(255,255,255,0.90)",
         "field_text": "#0B0B0F", "field_hint": "#3C3C43",
         "answer_size": 16, "answer_weight": 500,
@@ -126,6 +129,68 @@ GREEN = THEMES[DEFAULT_THEME]["ok"]
 RED = THEMES[DEFAULT_THEME]["danger"]
 TEXT = THEMES[DEFAULT_THEME]["text"]
 TEXT_2 = THEMES[DEFAULT_THEME]["text_2"]
+
+SNAP_QUESTION = "Посмотри на снимок экрана: что на нём и как мне ответить или решить задачу?"
+
+
+def _choices_path() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(base) / "ghost" / "choices.json"
+
+
+def load_choices() -> dict:
+    """What the person picked in Settings last time (model, mode, switches)."""
+    try:
+        data = json.loads(_choices_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_choices(choices: dict) -> None:
+    path = _choices_path()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(choices, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as error:
+        logger.warning("settings not saved: %s", type(error).__name__)
+
+
+class _Switch(QAbstractButton):
+    """An Apple-style on/off switch."""
+
+    def __init__(self, on_colour: str, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(40, 24)
+        self.setCursor(Qt.PointingHandCursor)
+        self._on = QColor(on_colour)
+
+    def sizeHint(self):
+        return QSize(40, 24)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        track = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._on if self.isChecked() else QColor(120, 120, 128, 80))
+        p.drawRoundedRect(track, track.height() / 2, track.height() / 2)
+        knob = self.height() - 4
+        x = self.width() - knob - 2 if self.isChecked() else 2
+        p.setBrush(QColor(0, 0, 0, 40))
+        p.drawEllipse(QRectF(x, 2.6, knob, knob))
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QRectF(x, 2, knob, knob))
+
+
+class _ModelRelay(QObject):
+    """Brings the model list from a background request to the GUI thread."""
+
+    ready = Signal(list)
+
 
 class _ElidedLabel(QLabel):
     """One-line status: a long message ends with … instead of a cut letter.
@@ -224,6 +289,12 @@ class OverlayWindow(QWidget):
         self._mode = "auto"
         self._mode_btn = None
         self._blur_timer = None
+        self._http_model = None
+        self._models_loading = False
+        self._model_relay = _ModelRelay(self)
+        self._model_relay.ready.connect(self._on_models)
+        self._choices = load_choices()
+        self._apply_choices()
         overlay_cfg = self._cfg.setdefault("overlay", {})
         self._t = theme(overlay_cfg.get("theme"))
         self.setWindowTitle(str(overlay_cfg.get("title", "Ghost")))
@@ -236,6 +307,23 @@ class OverlayWindow(QWidget):
         self._setup_tray()
         if self._autostart_requested():
             QTimer.singleShot(300, self._autostart)
+
+    def _apply_choices(self):
+        """Settings picked in the panel win over the profile file, and survive a restart."""
+        choices = self._choices
+        backend = self._cfg.setdefault("backend", {})
+        if choices.get("model") and str(backend.get("provider", "")).lower() == "http":
+            backend["model"] = str(choices["model"])
+        if choices.get("mode") in ("auto", "manual"):
+            self._cfg.setdefault("behavior", {})["mode"] = choices["mode"]
+        if isinstance(choices.get("screenshot_each"), bool):
+            self._cfg.setdefault("screenshot", {})["enabled"] = choices["screenshot_each"]
+        if isinstance(choices.get("hide_from_capture"), bool):
+            self._cfg.setdefault("overlay", {})["hide_from_capture"] = choices["hide_from_capture"]
+
+    def _remember(self, **values):
+        self._choices.update(values)
+        save_choices(self._choices)
 
     def _autostart_requested(self) -> bool:
         return str((self._cfg.get("overlay") or {}).get("autostart", "")).lower() \
@@ -303,16 +391,19 @@ class OverlayWindow(QWidget):
         self._mode_btn.setStyleSheet(self._segment_style())
         self._mode_btn.setFixedWidth(self._widest(self._mode_btn, "Авто", "Ручной"))
         self._mode_btn.clicked.connect(self._toggle_mode)
-        self._set_mode_ui(str(self._cfg.get("behavior", {}).get("mode", "auto")))
 
         # Every tool says what it does: in an interview there is no time to
         # hover for a tooltip.
         self._snap_btn = self._tool_button(
-            "camera", "Снимок", "Снять экран к следующему ответу (Ctrl+Shift+S)", self._snap_now)
+            "camera", "Снимок", "Снять экран и сразу спросить про него (Ctrl+Shift+S)", self._snap_now)
         self._hide_btn = self._tool_button(
-            "eye-off", "Скрыть", "Скрыть оверлей (Ctrl+Shift+H)", self.toggle_hide)
+            "eye-off", "Скрыть",
+            "Спрятать окно от себя (Ctrl+Shift+H — вернуть). На демонстрации экрана Ghost "
+            "не виден и без этого", self.toggle_hide)
         self._settings = self._tool_button(
-            "gear", "Настройки", "Изменить инструменты (tools.yaml)", self._open_settings)
+            "gear", "Настройки", "Модель, режим ответа, снимки, резюме, скрытие от демонстрации",
+            self._toggle_settings)
+        self._settings.setCheckable(True)
 
         # One glass capsule holds the tools, like a toolbar group on macOS.
         group = QWidget()
@@ -377,7 +468,13 @@ class OverlayWindow(QWidget):
             QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
         """)
         self._answer_area.setHtml(self._welcome_html())
-        outer.addWidget(self._answer_area, 1)
+
+        # Settings open in place of the answer, like a sheet: one window, no dialogs.
+        self._pages = QStackedWidget()
+        self._pages.addWidget(self._answer_area)
+        self._pages.addWidget(self._build_settings_page())
+        outer.addWidget(self._pages, 1)
+        self._set_mode_ui(str(self._cfg.get("behavior", {}).get("mode", "auto")))
 
         # ── the typed question: a capsule field and a round send button ──
         ask_row = QHBoxLayout()
@@ -414,7 +511,7 @@ class OverlayWindow(QWidget):
         ask_row.addWidget(self._ask_btn)
         outer.addLayout(ask_row)
 
-        # ── footer: quiet text buttons, what Ghost heard, the pace ──
+        # ── footer: what the answers rest on, what Ghost heard, the pace ──
         footer = QHBoxLayout()
         footer.setSpacing(2)
 
@@ -424,38 +521,24 @@ class OverlayWindow(QWidget):
         self._folder_btn.setIconSize(QSize(14, 14))
         self._folder_btn.setFixedHeight(24)
         self._folder_btn.setStyleSheet(self._link_style())
-        self._folder_btn.setToolTip(wd or "Выбрать папку проекта")
+        self._folder_btn.setToolTip(wd or "Папка проекта, в которой работает CLI-модель")
         self._folder_btn.clicked.connect(self._pick_folder)
+        # The folder matters to the CLI tools only; an HTTP model never reads it.
+        self._folder_btn.setVisible(self._pickers_visible())
 
-        self._profile_btn = QPushButton("Профиль")
+        self._profile_btn = QPushButton(self._profile_text())
         self._profile_btn.setFixedHeight(24)
         self._profile_btn.setStyleSheet(self._link_style())
-        self._profile_btn.setToolTip("Резюме и вакансия, по которым отвечают")
+        self._profile_btn.setToolTip("Резюме и вакансия, на которые опираются ответы — нажми, чтобы выбрать")
         self._profile_btn.clicked.connect(self._pick_profile)
 
-        # Whether a screenshot may go with a question at all; the camera in
-        # the header takes one now.
-        self._scr = QPushButton(" Экран")
-        self._scr.setCheckable(True)
-        self._scr.setChecked(self._cfg.get("screenshot", {}).get("enabled", True))
-        self._scr.setIconSize(QSize(14, 14))
-        self._scr.setToolTip("Разрешить снимок экрана к вопросам по коду")
-        self._scr.setFixedHeight(24)
-        self._scr.setStyleSheet(self._link_style())
-        self._scr.toggled.connect(self._paint_scr)
-        self._paint_scr(self._scr.isChecked())
-        # The switch never changes width; the names that do come after it.
-        for button in (self._scr, self._folder_btn, self._profile_btn):
+        self._model_btn = QPushButton(self._model_text())
+        self._model_btn.setFixedHeight(24)
+        self._model_btn.setStyleSheet(self._link_style())
+        self._model_btn.setToolTip("Кто отвечает — нажми, чтобы выбрать другую модель")
+        self._model_btn.clicked.connect(self._open_settings_page)
+        for button in (self._folder_btn, self._profile_btn, self._model_btn):
             footer.addWidget(button)
-
-        # Tool and model pickers belong to the CLI adapters. With the HTTP
-        # profile the config already says which model answers, and a dropdown
-        # that silently rewrites it is how an interview loses its transport.
-        if not self._pickers_visible():
-            self._tool = None
-            self._model = None
-        else:
-            self._build_backend_pickers(footer)
 
         self._caption = QLabel("")
         self._caption.setStyleSheet(self._footer_text_style(t["text_3"]))
@@ -469,6 +552,100 @@ class OverlayWindow(QWidget):
 
         self._sync_run_buttons()
         self._setup_hotkeys()
+
+    def _build_settings_page(self) -> QWidget:
+        t = self._t
+        page = QWidget()
+        grid = QGridLayout(page)
+        grid.setContentsMargins(TEXT_INSET, 2, 4, 0)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+
+        def name(text, tip=""):
+            label = QLabel(text)
+            label.setStyleSheet(f"color: {t['text']}; font-size: 13px; font-weight: 600;"
+                                f" font-family: {t['font']};")
+            label.setToolTip(tip)
+            return label
+
+        # Who answers.
+        grid.addWidget(name("Модель"), 0, 0)
+        models = QHBoxLayout()
+        models.setSpacing(6)
+        # Tool and model pickers belong to the CLI adapters. With the HTTP
+        # profile only the model name changes: rewriting the whole tool entry
+        # is how an interview lost its transport on 2026-11-23.
+        if self._pickers_visible():
+            self._build_backend_pickers(models)
+            self._http_model = None
+        else:
+            self._tool = None
+            self._model = None
+            self._http_model = QComboBox()
+            self._http_model.setStyleSheet(self._combo_style())
+            self._http_model.setMinimumWidth(200)
+            self._http_model.addItem(str(self._cfg.get("backend", {}).get("model") or ""))
+            self._http_model.setToolTip("Список моделей приходит с сервера при открытии настроек")
+            self._http_model.activated.connect(self._choose_http_model)
+            models.addWidget(self._http_model)
+        models.addStretch(1)
+        grid.addLayout(models, 0, 1)
+
+        # When it answers.
+        grid.addWidget(name("Отвечать", "Авто — сам, как только интервьюер договорил вопрос.\n"
+                                        "Ручной — только по кнопке «спросить» или Ctrl+Enter."), 0, 2)
+        segments = QWidget()
+        segments.setObjectName("modeSegments")
+        segments.setAttribute(Qt.WA_StyledBackground, True)
+        segments.setStyleSheet(f"#modeSegments {{ background: {t['group_bg']};"
+                               f" border: 1px solid {t['group_border']}; border-radius: 15px; }}")
+        segments.setFixedHeight(30)
+        row = QHBoxLayout(segments)
+        row.setContentsMargins(2, 2, 2, 2)
+        row.setSpacing(2)
+        self._mode_auto_seg = QPushButton("Сам, когда вопрос закончен")
+        self._mode_manual_seg = QPushButton("Только по кнопке")
+        for button, mode in ((self._mode_auto_seg, "auto"), (self._mode_manual_seg, "manual")):
+            button.setCheckable(True)
+            button.setFixedHeight(26)
+            button.setStyleSheet(self._segment_style())
+            button.clicked.connect(lambda _checked=False, chosen=mode: self._choose_mode(chosen))
+            row.addWidget(button)
+        grid.addWidget(segments, 0, 3, Qt.AlignLeft)
+
+        # What the answers rest on.
+        grid.addWidget(name("Резюме и вакансия", "Текстовые файлы, по которым Ghost отвечает о тебе"), 1, 0)
+        self._profile_pick = QPushButton("Выбрать файлы…")
+        self._profile_pick.setFixedHeight(26)
+        self._profile_pick.setStyleSheet(self._link_style())
+        self._profile_pick.clicked.connect(self._pick_profile)
+        grid.addWidget(self._profile_pick, 1, 1, Qt.AlignLeft)
+
+        # A screenshot with every question, not only on «Снимок».
+        grid.addWidget(name("Снимок экрана к каждому вопросу",
+                            "Выключено — экран уходит модели только по кнопке «Снимок».\n"
+                            "Включено — с каждым вопросом, медленнее."), 1, 2)
+        self._scr = _Switch(t["accent"])
+        self._scr.setChecked(bool(self._cfg.get("screenshot", {}).get("enabled", True)))
+        self._scr.toggled.connect(self._choose_screenshot_each)
+        grid.addWidget(self._scr, 1, 3, Qt.AlignLeft)
+
+        # Invisible to the call, visible to me.
+        grid.addWidget(name("Скрывать Ghost на демонстрации экрана",
+                            "В Zoom, Meet и скриншотах окна нет, а ты его видишь (KDE Plasma 6)"), 2, 2)
+        self._capture_switch = _Switch(t["accent"])
+        self._capture_switch.setChecked(self._hide_from_capture())
+        self._capture_switch.toggled.connect(self._choose_hide_from_capture)
+        grid.addWidget(self._capture_switch, 2, 3, Qt.AlignLeft)
+
+        keys = QLabel("Ctrl+Enter — ответить · Ctrl+Shift+S — снимок · "
+                      "Ctrl+Shift+H — спрятать · Ctrl+Shift+A — Авто/Ручной")
+        keys.setStyleSheet(self._footer_text_style(t["text_3"]))
+        grid.addWidget(keys, 3, 0, 1, 4)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        grid.setRowStretch(4, 1)
+        return page
 
     @staticmethod
     def _widest(button: QPushButton, *texts: str) -> int:
@@ -487,9 +664,6 @@ class OverlayWindow(QWidget):
         running = self._stop.isEnabled()
         self._start.setVisible(not running)
         self._stop.setVisible(running)
-
-    def _paint_scr(self, on: bool):
-        self._scr.setIcon(icon("camera", self._t["accent"] if on else self._t["text_3"], 14))
 
     def _tool_button(self, name: str, text: str, tip: str, slot) -> QPushButton:
         button = QPushButton(" " + text)
@@ -513,19 +687,24 @@ class OverlayWindow(QWidget):
         self._blur_timer.start(40)
 
     def _blur_rects(self, scale: float = 1.0) -> list:
-        """The rounded body as horizontal strips, the region format KWin reads."""
+        """The rounded body as one-pixel strips in device pixels, the region KWin reads.
+
+        The strips are cut after scaling: cut before, a 125 % screen leaves every
+        fourth row of the corners unblurred, which shows as stripes.
+        """
         body = self._body_rect()
-        r = float(self._t["radius"])
-        x0, y0, w, h = body.x(), body.y(), body.width(), body.height()
+        left, right = round(body.left() * scale), round(body.right() * scale)
+        top, bottom = round(body.top() * scale), round(body.bottom() * scale)
+        r = self._t["radius"] * scale
+        rows = min(int(math.ceil(r)), (bottom - top) // 2)
         rects = []
-        for row in range(int(r)):
+        for row in range(rows):
             dy = r - row - 0.5
-            inset = r - math.sqrt(max(r * r - dy * dy, 0.0))
-            rects.append((x0 + inset, y0 + row, w - 2 * inset, 1))
-            rects.append((x0 + inset, y0 + h - row - 1, w - 2 * inset, 1))
-        rects.append((x0, y0 + r, w, h - 2 * r))
-        return [(round(x * scale), round(y * scale), max(1, round(rw * scale)), max(1, round(rh * scale)))
-                for x, y, rw, rh in rects]
+            inset = int(round(r - math.sqrt(max(r * r - dy * dy, 0.0))))
+            rects.append((left + inset, top + row, right - left - 2 * inset, 1))
+            rects.append((left + inset, bottom - row - 1, right - left - 2 * inset, 1))
+        rects.append((left, top + rows, right - left, bottom - top - 2 * rows))
+        return rects
 
     def _apply_blur_behind(self):
         """Ask KWin to blur what is behind the glass (the hint KWindowEffects sets)."""
@@ -596,12 +775,14 @@ class OverlayWindow(QWidget):
         t = self._t
         return f"""
             QComboBox {{
-                background: transparent; border: none; border-radius: 9px;
-                padding: 3px 8px; color: {t['text_2']}; font-size: 12px; font-weight: 500;
-                font-family: {t['font']};
+                background: {t['field_bg']}; border: 1px solid {t['field_border']};
+                border-radius: 13px; padding: 3px 26px 3px 12px; min-height: 20px;
+                color: {t['text']}; font-size: 13px; font-weight: 600; font-family: {t['font']};
             }}
             QComboBox:hover {{ background: {t['hover']}; }}
-            QComboBox::drop-down {{ border: none; width: 14px; }}
+            QComboBox::drop-down {{ border: none; width: 22px; subcontrol-position: center right; }}
+            QComboBox::down-arrow {{ image: url("{icon_file('chevron-down', t['text_2'])}");
+                                     width: 12px; height: 12px; }}
             QComboBox QAbstractItemView {{
                 background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.12);
                 padding: 4px; outline: none;
@@ -707,6 +888,8 @@ class OverlayWindow(QWidget):
 
     def _on_tool_changed(self, _idx):
         self._refresh_models()
+        if getattr(self, "_model_btn", None) is not None:
+            self._model_btn.setText(self._model_text())
 
     # ── folder / settings ──
 
@@ -718,13 +901,103 @@ class OverlayWindow(QWidget):
             self._folder_btn.setToolTip(d)
             self._cfg.setdefault("backend", {})["workdir"] = d
 
-    def _open_settings(self):
-        import subprocess
-        path = PROJECT_ROOT / "tools.yaml"
-        try:
-            subprocess.Popen(["xdg-open", str(path)])
-        except Exception as e:
-            logger.warning(f"cannot open tools.yaml: {e}")
+    def _toggle_settings(self):
+        if self._pages.currentIndex() == 1:
+            self._show_answers()
+        else:
+            self._open_settings_page()
+
+    def _open_settings_page(self):
+        self._pages.setCurrentIndex(1)
+        self._settings.setChecked(True)
+        self._refresh_model_list()
+
+    def _show_answers(self):
+        self._pages.setCurrentIndex(0)
+        self._settings.setChecked(False)
+
+    def _profile_text(self) -> str:
+        resume = (self._cfg.get("context") or {}).get("resume")
+        return f"Резюме: {Path(str(resume)).stem[:18]}" if resume else "Резюме: не выбрано"
+
+    def _model_text(self) -> str:
+        if self._tool is not None and self._model is not None:
+            return f"Модель: {self._current_tool().get('label', '')} · {self._model.currentText()}"
+        return f"Модель: {self._cfg.get('backend', {}).get('model') or 'не выбрана'}"
+
+    def _refresh_model_list(self):
+        """Ask the endpoint which models it has; the answer arrives on the GUI thread."""
+        if self._http_model is None or self._models_loading:
+            return
+        self._models_loading = True
+        backend = dict(self._cfg.get("backend") or {})
+        spec = dict(backend.get("http_spec") or {})
+        spec.setdefault("model", backend.get("model") or "")
+        relay = self._model_relay
+
+        def fetch():
+            names = []
+            try:
+                from llm_http import backend_from_spec
+                names = backend_from_spec(spec).list_models()
+            except Exception as error:          # noqa: BLE001 - an empty list is the honest answer
+                logger.warning("model list unavailable: %s", type(error).__name__)
+            relay.ready.emit([str(name) for name in names if name])
+
+        threading.Thread(target=fetch, daemon=True, name="ghost-models").start()
+
+    def _on_models(self, names: list):
+        self._models_loading = False
+        combo = self._http_model
+        if combo is None:
+            return
+        current = combo.currentText()
+        ordered = [current] + sorted(name for name in set(names) if name != current)
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(ordered)
+        combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+        if not names:
+            combo.setToolTip("Сервер не прислал список моделей — осталась текущая")
+
+    def _choose_http_model(self, index: int):
+        name = self._http_model.itemText(index)
+        if not name:
+            return
+        # Only the name: the transport (http_spec) is never rewritten from the UI.
+        self._cfg.setdefault("backend", {})["model"] = name
+        self._remember(model=name)
+        self._model_btn.setText(self._model_text())
+        later = " — со следующего «Слушать»" if self._worker is not None else ""
+        self._status_lbl.setText(f"● Модель: {name}{later}")
+
+    def _choose_mode(self, mode: str):
+        self._set_mode_ui(mode)
+        setter = getattr(self._worker, "set_mode", None)
+        if setter is not None:
+            setter(self._mode)
+        self._remember(mode=self._mode)
+
+    def _choose_screenshot_each(self, on: bool):
+        self._cfg.setdefault("screenshot", {})["enabled"] = bool(on)
+        self._remember(screenshot_each=bool(on))
+
+    def _hide_from_capture(self) -> bool:
+        return bool((self._cfg.get("overlay") or {}).get("hide_from_capture", True))
+
+    def _choose_hide_from_capture(self, on: bool):
+        self._cfg.setdefault("overlay", {})["hide_from_capture"] = bool(on)
+        self._remember(hide_from_capture=bool(on))
+        self._apply_capture_flag()
+
+    def _apply_capture_flag(self):
+        """KDE: keep the overlay out of screen sharing and screenshots (or let it back)."""
+        if QApplication.platformName() == "offscreen":
+            return
+        import kwin_exclude
+        if kwin_exclude.supported():
+            kwin_exclude.set_excluded_async(self._hide_from_capture())
 
     # ── tray ──
 
@@ -862,6 +1135,7 @@ class OverlayWindow(QWidget):
     # ── pipeline signal handlers ──
 
     def _on_question(self, text):
+        self._show_answers()
         self._status_lbl.setText("◐ Печатаю…")
         self._append_answer(f"Q: {text}", color=self._t["text_2"])
         self._begin_answer_block()           # empty paragraph for live streaming
@@ -967,23 +1241,32 @@ class OverlayWindow(QWidget):
         self._snap_btn.setIcon(icon("camera", self._t["icon"], 17))
 
     def _snap_now(self):
+        """Take the screen and ask about it right away; a typed question goes with it."""
         worker = self._worker
         request = getattr(worker, "request_screenshot", None)
         if request is None:
-            self._status_lbl.setText("● Снимок нужен во время интервью")
+            self._status_lbl.setText("● Снимок работает во время интервью — нажми ▶ Слушать")
             return
         request()
         self._snap_btn.setIcon(icon("camera", self._t["accent"], 17))
-        self._status_lbl.setText("● Снимок экрана пойдёт в следующий ответ")
+        ask = getattr(worker, "ask_now", None)
+        typed = self._input.text().strip()
+        if ask is not None and ask(typed or SNAP_QUESTION):
+            self._input.clear()
+            self._show_answers()
+            self._status_lbl.setText("◐ Смотрю на экран…")
+        else:
+            self._status_lbl.setText("● Снимок экрана пойдёт в следующий ответ")
 
     def _toggle_mode(self):
-        self._set_mode_ui("manual" if self._mode == "auto" else "auto")
-        setter = getattr(self._worker, "set_mode", None)
-        if setter is not None:
-            setter(self._mode)
+        self._choose_mode("manual" if self._mode == "auto" else "auto")
 
     def _set_mode_ui(self, mode: str):
         self._mode = "manual" if str(mode).lower() == "manual" else "auto"
+        for segment, value in ((getattr(self, "_mode_auto_seg", None), "auto"),
+                               (getattr(self, "_mode_manual_seg", None), "manual")):
+            if segment is not None:
+                segment.setChecked(self._mode == value)
         if self._mode_btn is None:
             return
         self._mode_btn.setText("Ручной" if self._mode == "manual" else "Авто")
@@ -1004,11 +1287,11 @@ class OverlayWindow(QWidget):
             self, "Вакансия (md или txt)", start, "Текст (*.md *.txt);;Все файлы (*)")
         if vacancy:
             context["job_description"] = vacancy
-        self._profile_btn.setText(Path(resume).stem[:18] or "Профиль")
+        self._profile_btn.setText(self._profile_text())
         refresh = getattr(self._worker, "refresh_context", None)
         if refresh is not None:
             refresh()
-            self._status_lbl.setText("● Профиль обновлён: ответы опираются на него")
+            self._status_lbl.setText("● Резюме обновлено: ответы опираются на него")
 
     def _on_transcript(self, text: str):
         short = text if len(text) <= 120 else text[:117] + "…"
@@ -1055,6 +1338,8 @@ class OverlayWindow(QWidget):
         super().showEvent(event)
         self._push_exclude_rect()
         self._schedule_blur()
+        # An override-redirect window is a new KWin object after every map.
+        QTimer.singleShot(300, self._apply_capture_flag)
 
     def hideEvent(self, event):
         super().hideEvent(event)

@@ -10,6 +10,10 @@ region is blanked before anything leaves the machine.
 
 import io
 import logging
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -33,7 +37,7 @@ class ScreenGrabber:
     def __init__(self, output_path: str = "temp_screen.png", monitor_idx: int = 0,
                  hash_threshold: int = 5, max_side: int = MAX_SIDE,
                  compress_level: int = COMPRESS_LEVEL, wayland: str = "auto",
-                 wayland_transport=None):
+                 wayland_transport=None, spectacle: Optional[str] = None):
         self.output_path = Path(output_path)
         self.monitor_idx = monitor_idx
         self.hash_threshold = hash_threshold
@@ -44,7 +48,9 @@ class ScreenGrabber:
         self._sct = None            # opened on the first grab, not on construction
         self.wayland = str(wayland or "auto").lower()
         self._wayland_transport = wayland_transport
-        self.backend = None         # "kwin" or "mss", set by the first successful grab
+        # Spectacle as the second Wayland route; the worker turns it on, tests do not.
+        self._spectacle = spectacle
+        self.backend = None         # "kwin", "spectacle" or "mss", set by the first grab
 
     # ---- own-window exclusion ----
 
@@ -96,20 +102,65 @@ class ScreenGrabber:
         except Exception as error:               # noqa: BLE001 - a picture must not break an interview
             logger.warning("compositor screenshot failed: %s", type(error).__name__)
             png = None
-        if png is None:
+        backend = "kwin"
+        if png is None or kwin_capture.looks_empty(png):
             if self.wayland == "kwin":
-                logger.warning("KWin screenshot was requested but returned nothing")
+                logger.warning("KWin screenshot came back empty")
+            # KWin hands us nothing (or a blank frame) but lets Spectacle take the screen.
+            png = self._spectacle_png()
+            backend = "spectacle"
+        if png is None:
             return None
         if kwin_capture.looks_empty(png):
-            logger.warning("KWin screenshot came back without detail")
+            logger.warning("%s screenshot came back without detail", backend)
             return None
         img = Image.open(io.BytesIO(png)).convert("RGB")
+        if backend == "spectacle":
+            img = self._crop_to_region(img, region)
         img = self._blank_excluded(img, region[0], region[1])
         if max(img.size) > self.max_side:
             img.thumbnail((self.max_side, self.max_side), Image.LANCZOS)
         left, top, width, height = region
-        self.backend = "kwin"
+        self.backend = backend
         return img, {"left": left, "top": top, "width": width, "height": height}
+
+    def _spectacle_png(self) -> Optional[bytes]:
+        """The whole desktop through Spectacle, which KWin trusts with the screen."""
+        if self._spectacle is None or shutil.which(self._spectacle) is None:
+            return None
+        directory = Path(tempfile.mkdtemp(prefix="ghost-shot-"))
+        out = directory / "frame.png"
+        try:
+            subprocess.run([self._spectacle, "--background", "--nonotify", "--fullscreen",
+                            "--output", str(out)], timeout=15, check=False,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (out.exists() and out.stat().st_size):
+                time.sleep(0.05)
+            return out.read_bytes() if out.exists() and out.stat().st_size else None
+        except (OSError, subprocess.SubprocessError) as error:
+            logger.warning("Spectacle screenshot failed: %s", type(error).__name__)
+            return None
+        finally:
+            out.unlink(missing_ok=True)
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+    def _crop_to_region(self, img: Image.Image, region) -> Image.Image:
+        """Spectacle shoots every monitor; keep the configured one."""
+        sct = self._capture()
+        everything = sct.monitors[0]
+        left, top, width, height = region
+        if (width, height) == (everything["width"], everything["height"]):
+            return img
+        scale = img.width / max(1, everything["width"])
+        box = (int((left - everything["left"]) * scale), int((top - everything["top"]) * scale),
+               int((left - everything["left"] + width) * scale),
+               int((top - everything["top"] + height) * scale))
+        return img.crop(box)
 
     def _region(self):
         sct = self._capture()
@@ -130,11 +181,11 @@ class ScreenGrabber:
         img = self._blank_excluded(img, monitor["left"], monitor["top"])
         if max(img.size) > self.max_side:
             img.thumbnail((self.max_side, self.max_side), Image.LANCZOS)
+        if kwin_capture.supported() and kwin_capture.looks_empty(_as_png(img)):
+            # A black frame would make the model describe nothing with confidence.
+            raise RuntimeError("the screen came back black: X11 cannot see a Wayland desktop")
         if self.backend is None:
             self.backend = "mss"
-            if kwin_capture.supported() and kwin_capture.looks_empty(_as_png(img)):
-                logger.warning("X11 grab of a Wayland screen is usually black: "
-                               "install jeepney or leave screenshot.wayland on auto")
         return img, monitor
 
     def _save(self, img: Image.Image) -> Path:
