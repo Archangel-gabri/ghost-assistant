@@ -49,7 +49,7 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: \
             pytest==8.4.2 ruff==0.15.13 \
             PySide6-Essentials==6.11.1 numpy==2.3.5 PyYAML==6.0.3 \
-            Pillow==12.2.0 ImageHash==4.3.2 mss==10.2.0
+            Pillow==12.2.0 ImageHash==4.3.2 mss==10.2.0 python-xlib==0.33
 
       - name: Verify the actual offscreen Qt runtime
         run: python -c "from PySide6.QtWidgets import QApplication; app = QApplication([]); print('offscreen Qt ready')"
